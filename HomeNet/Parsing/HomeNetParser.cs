@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Documents;
 using System.Windows.Media.Imaging;
+using HomeNet.Networking;
 
 namespace HomeNet.Parsing
 {
@@ -103,8 +104,9 @@ namespace HomeNet.Parsing
                     if (href.Length == 0) continue;
                     if (href.StartsWith("//")) href = baseUri.Scheme + ":" + href;
 
+                    // A page opened from disk may use stylesheets from disk; a web page may not
                     if (Uri.TryCreate(baseUri, href, out Uri cssUri) &&
-                        (cssUri.Scheme == Uri.UriSchemeHttp || cssUri.Scheme == Uri.UriSchemeHttps))
+                        (cssUri.Scheme == Uri.UriSchemeHttp || cssUri.Scheme == Uri.UriSchemeHttps || (cssUri.IsFile && baseUri.IsFile)))
                     {
                         sources.Add(DownloadStylesheetAsync(cssUri, cancellationToken));
                         sourceMedia.Add(node.GetAttribute("media"));
@@ -198,6 +200,10 @@ namespace HomeNet.Parsing
                 using (var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
                     cts.CancelAfter(StylesheetBudget);
+                    if (uri.IsFile)
+                    {
+                        return await System.IO.File.ReadAllTextAsync(uri.LocalPath, cts.Token).ConfigureAwait(false);
+                    }
                     return await SharedHttp.Client.GetStringAsync(uri, cts.Token).ConfigureAwait(false);
                 }
             }

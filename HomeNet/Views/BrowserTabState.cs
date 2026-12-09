@@ -52,6 +52,14 @@ namespace HomeNet.Views
         public TreeViewItem RootNode { get; set; }
         public TreeViewItem CurrentNode { get; set; }
 
+        // The address being loaded right now (shown in the omnibox while loading); CurrentUrl stays the page on screen
+        public string PendingUrl { get; set; }
+
+        // True while the tab shows an error page instead of History[HistoryIndex]. Back then returns to that entry,
+        // and Reload / "Try again" repeats the failed load through RetryLoad.
+        public bool ShowingError { get; set; }
+        public Func<Task> RetryLoad { get; set; }
+
         // PropertyChanged implementation
         public event PropertyChangedEventHandler PropertyChanged;
         protected void OnPropertyChanged(string name) =>

@@ -12,16 +12,65 @@ using System.Threading.Tasks;
 
 namespace HomeNet.Networking
 {
+    // What the tab should do with a response
+    public enum ResponseKind
+    {
+        Html,     // parse and render
+        Text,     // text/plain, JSON, XML, error bodies: show as plain text
+        Image,    // show the image on its own page
+        Download  // anything else: save to disk, don't touch the tab
+    }
+
+    // Thrown when a response is bigger than HomeNet is willing to hold in memory
+    public class ResponseTooLargeException : Exception
+    {
+        public ResponseTooLargeException(string message) : base(message) { }
+    }
+
+    public sealed class HomeNetResponse
+    {
+        public string Url { get; init; }                 // final address, after redirects
+        public int StatusCode { get; init; }
+        public string StatusLine { get; init; }
+        public IReadOnlyDictionary<string, string> Headers { get; init; }
+        public string MediaType { get; init; }           // "text/html", lower case, without parameters ("" if missing)
+        public ResponseKind Kind { get; init; }
+        public string Text { get; init; }                // decoded body for Html / Text; null for Image / Download
+        public long? ContentLength { get; init; }        // as announced by the server, if it did
+    }
+
     public class HomeNetEngine
     {
         private const int MaxRedirects = 20; // same limit as Chrome and Firefox
+        private const int MaxHeaderBytes = 64 * 1024;
+        private const int MaxBodyBytes = 25 * 1024 * 1024;     // raw bytes on the wire for one page
+        private const int MaxDecodedBytes = 50 * 1024 * 1024;  // after decompression (stops gzip bombs)
         private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
         private static readonly byte[] HeaderTerminator = { (byte)'\r', (byte)'\n', (byte)'\r', (byte)'\n' };
+        private static readonly byte[] LineTerminator = { (byte)'\r', (byte)'\n' };
         private static readonly Regex MetaCharsetRegex = new Regex(@"<meta[^>]+charset\s*=\s*[""']?\s*([a-zA-Z0-9_\-:.]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // Links with these schemes never go over HTTP. MainWindow hands mailto/tel to the OS; the rest are refused here.
+        private static readonly HashSet<string> NonWebSchemes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "mailto", "tel", "sms", "callto", "javascript", "vbscript", "data", "file", "about", "blob", "ftp", "ws", "wss"
+        };
+
+        private static readonly HashSet<string> TextMediaTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "text/plain", "text/css", "text/javascript", "text/csv", "text/xml", "text/markdown",
+            "application/json", "application/xml", "application/javascript", "application/ld+json", "application/manifest+json"
+        };
+
+        // Formats WPF can decode (WebP needs the Windows codec, which current Windows versions ship)
+        private static readonly HashSet<string> ImageMediaTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "image/png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/bmp", "image/x-icon",
+            "image/vnd.microsoft.icon", "image/tiff", "image/webp"
+        };
 
         private readonly Action<string> _statusCallback;
         private readonly Action<string> _urlCallback;
-        private readonly Action<string> _htmlCallback;
 
         static HomeNetEngine()
         {
@@ -29,49 +78,31 @@ namespace HomeNet.Networking
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         }
 
-        public HomeNetEngine(Action<string> statusCallback = null, Action<string> urlCallback = null, Action<string> htmlCallback = null)
+        public HomeNetEngine(Action<string> statusCallback = null, Action<string> urlCallback = null)
         {
             _statusCallback = statusCallback ?? (_ => { });
             _urlCallback = urlCallback ?? (_ => { });
-            _htmlCallback = htmlCallback ?? (_ => { });
         }
 
-        private string GetUserAgent()
+        public static bool IsNonWebScheme(string url, out string scheme)
         {
-            string version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(2) ?? "0.1";
-            return $"HomeNet/{version}";
+            scheme = null;
+            if (string.IsNullOrWhiteSpace(url)) return false;
+
+            int colon = url.IndexOf(':');
+            if (colon <= 0) return false;
+
+            string candidate = url.Substring(0, colon).Trim();
+            if (!NonWebSchemes.Contains(candidate)) return false;
+
+            scheme = candidate.ToLowerInvariant();
+            return true;
         }
 
-        public async void LoadUrl(string url)
-        {
-            try
-            {
-                string html = await FetchPageAsync(url, null, "GET");
-                _htmlCallback(html);
-            }
-            catch (Exception ex)
-            {
-                _statusCallback($"Error: {ex.Message}");
-            }
-        }
-
-        public async void LoadUrlWithPost(string url, Dictionary<string, string> postData)
-        {
-            try
-            {
-                string html = await FetchPageAsync(url, postData, "POST");
-                _htmlCallback(html);
-            }
-            catch (Exception ex)
-            {
-                _statusCallback($"Error: {ex.Message}");
-            }
-        }
-
-        // Returns the response as "status line + headers + blank line + decoded body", the same shape as before,
-        // so callers can keep splitting on the first "\r\n\r\n". The body is already de-chunked, decompressed and
-        // decoded with the page's real charset; Transfer-Encoding / Content-Encoding / Content-Length are removed.
-        public async Task<string> FetchPageAsync(string inputUrl, Dictionary<string, string> postData = null, string method = "GET", int redirectCount = 0, CancellationToken cancellationToken = default)
+        // Follows redirects, then returns the response. For Html/Text the body is de-chunked, decompressed and decoded
+        // with the page's real charset. For Image/Download the body is NOT read: the caller fetches it separately
+        // (to disk, or through the image pipeline), so a link to a 2 GB file never lands in memory.
+        public async Task<HomeNetResponse> FetchPageAsync(string inputUrl, Dictionary<string, string> postData = null, string method = "GET", int redirectCount = 0, CancellationToken cancellationToken = default)
         {
             if (redirectCount > MaxRedirects)
             {
@@ -85,23 +116,29 @@ namespace HomeNet.Networking
             timeout.CancelAfter(RequestTimeout);
             CancellationToken token = timeout.Token;
 
-            byte[] rawResponse;
+            HttpResponseParts response;
             try
             {
-                rawResponse = await SendRequestAsync(targetUri, isPost ? postData : null, token);
+                response = await SendRequestAsync(targetUri, isPost ? postData : null, token);
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 throw new TimeoutException($"{targetUri.Host} did not respond within {RequestTimeout.TotalSeconds:0} seconds.");
             }
 
-            HttpResponseParts response = ParseResponse(rawResponse);
+            // Every response can set cookies, redirects included (login flows set the session cookie on the 302)
+            StoreCookies(targetUri, response);
 
             if (IsRedirect(response.StatusCode) && response.Headers.TryGetValue("location", out string location))
             {
                 string redirectUrl = Uri.TryCreate(targetUri, location.Trim(), out Uri absoluteRedirectUri)
                     ? absoluteRedirectUri.AbsoluteUri
                     : location.Trim();
+
+                if (IsNonWebScheme(redirectUrl, out string scheme))
+                {
+                    throw new NotSupportedException($"The site tried to redirect to a {scheme}: address, which HomeNet doesn't follow.");
+                }
 
                 // 303 always becomes GET; 301/302 after a POST also become GET (what every browser does). 307/308 keep the method.
                 bool keepMethod = response.StatusCode == 307 || response.StatusCode == 308;
@@ -113,6 +150,28 @@ namespace HomeNet.Networking
                 return await FetchPageAsync(redirectUrl, nextPostData, nextMethod, redirectCount + 1, cancellationToken);
             }
 
+            response.Headers.TryGetValue("content-type", out string contentType);
+            string mediaType = GetMediaType(contentType);
+            long? contentLength = response.Headers.TryGetValue("content-length", out string lengthText) &&
+                                  long.TryParse(lengthText.Trim(), out long parsedLength) && parsedLength >= 0
+                ? parsedLength
+                : null;
+
+            if (response.BodySkipped)
+            {
+                _statusCallback($"{targetUri.Host} sent {(mediaType.Length > 0 ? mediaType : "a file")}.");
+                return new HomeNetResponse
+                {
+                    Url = targetUri.AbsoluteUri,
+                    StatusCode = response.StatusCode,
+                    StatusLine = response.StatusLine,
+                    Headers = response.Headers,
+                    MediaType = mediaType,
+                    Kind = response.Kind,
+                    ContentLength = contentLength
+                };
+            }
+
             _statusCallback("Decoding response...");
             byte[] body = response.Body;
 
@@ -121,11 +180,9 @@ namespace HomeNet.Networking
             {
                 body = DecodeChunked(body);
             }
-            else if (response.Headers.TryGetValue("content-length", out string lengthHeader) &&
-                     int.TryParse(lengthHeader.Trim(), out int contentLength) &&
-                     contentLength >= 0 && contentLength < body.Length)
+            else if (contentLength.HasValue && contentLength.Value < body.Length)
             {
-                Array.Resize(ref body, contentLength);
+                Array.Resize(ref body, (int)contentLength.Value);
             }
 
             if (response.Headers.TryGetValue("content-encoding", out string contentEncoding))
@@ -133,17 +190,31 @@ namespace HomeNet.Networking
                 body = Decompress(body, contentEncoding);
             }
 
-            response.Headers.TryGetValue("content-type", out string contentType);
             Encoding encoding = DetectEncoding(body, contentType, out int bomLength);
             string bodyText = encoding.GetString(body, bomLength, body.Length - bomLength);
 
             _statusCallback($"Loaded {targetUri.Host} ({response.StatusCode}, {body.Length:N0} bytes, {encoding.WebName}).");
-            return BuildHeaderBlock(response) + bodyText;
+            return new HomeNetResponse
+            {
+                Url = targetUri.AbsoluteUri,
+                StatusCode = response.StatusCode,
+                StatusLine = response.StatusLine,
+                Headers = response.Headers,
+                MediaType = mediaType,
+                Kind = response.Kind,
+                Text = bodyText,
+                ContentLength = contentLength
+            };
         }
 
         private static Uri NormalizeUrl(string inputUrl)
         {
             inputUrl = (inputUrl ?? string.Empty).Trim();
+
+            if (IsNonWebScheme(inputUrl, out string scheme))
+            {
+                throw new NotSupportedException($"HomeNet can't open {scheme}: links.");
+            }
 
             if (inputUrl.StartsWith("//"))
             {
@@ -158,7 +229,25 @@ namespace HomeNet.Networking
             return new Uri(inputUrl);
         }
 
-        private async Task<byte[]> SendRequestAsync(Uri targetUri, Dictionary<string, string> postData, CancellationToken token)
+        private static void StoreCookies(Uri uri, HttpResponseParts response)
+        {
+            foreach (var header in response.HeaderLines)
+            {
+                if (!header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase)) continue;
+
+                try
+                {
+                    // One header line at a time: joining them with ", " would break "Expires=Wed, 21 Oct ..." dates
+                    SharedHttp.Cookies.SetCookies(uri, header.Value);
+                }
+                catch (CookieException ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Cookie] Ignored cookie from {uri.Host}: {ex.Message}");
+                }
+            }
+        }
+
+        private async Task<HttpResponseParts> SendRequestAsync(Uri targetUri, Dictionary<string, string> postData, CancellationToken token)
         {
             string hostname = targetUri.IdnHost;
             int port = targetUri.Port;
@@ -213,9 +302,18 @@ namespace HomeNet.Networking
                 var request = new StringBuilder();
                 request.Append(postData != null ? "POST " : "GET ").Append(targetUri.PathAndQuery).Append(" HTTP/1.1\r\n");
                 request.Append("Host: ").Append(hostHeader).Append("\r\n");
-                request.Append("User-Agent: ").Append(GetUserAgent()).Append("\r\n");
+                request.Append("User-Agent: ").Append(SharedHttp.UserAgent).Append("\r\n");
                 request.Append("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
+                request.Append("Accept-Language: ").Append(SharedHttp.AcceptLanguage).Append("\r\n");
                 request.Append("Accept-Encoding: gzip, deflate, br\r\n");
+
+                // Secure cookies are only returned for https addresses; CookieContainer checks that for us
+                string cookieHeader = SharedHttp.Cookies.GetCookieHeader(targetUri);
+                if (!string.IsNullOrEmpty(cookieHeader))
+                {
+                    request.Append("Cookie: ").Append(cookieHeader).Append("\r\n");
+                }
+
                 if (bodyBytes != null)
                 {
                     request.Append("Content-Type: application/x-www-form-urlencoded\r\n");
@@ -233,26 +331,159 @@ namespace HomeNet.Networking
 
                 _statusCallback("Request sent. Awaiting server response...");
 
-                // Read raw bytes; decoding to text happens only once the whole body is here,
-                // so multi-byte characters split across reads are no longer corrupted
-                using var responseBuffer = new MemoryStream();
-                byte[] buffer = new byte[16384];
-                int bytesRead;
+                return await ReadResponseAsync(networkStream, token);
+            }
+        }
 
-                try
+        // Reads the status line and headers first, then decides whether the body is worth reading at all.
+        // Raw bytes are kept until the whole body is here, so multi-byte characters split across reads decode correctly.
+        private static async Task<HttpResponseParts> ReadResponseAsync(Stream stream, CancellationToken token)
+        {
+            var data = new MemoryStream();
+            byte[] buffer = new byte[16384];
+            int blockStart = 0;
+            bool endOfStream = false;
+
+            while (true)
+            {
+                // 1. Read until this header block is complete
+                int headerEnd = -1;
+                int scanFrom = blockStart;
+                while (true)
                 {
-                    while ((bytesRead = await networkStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+                    int length = (int)data.Length;
+                    if (length - blockStart >= 5 && !StartsWithHttp(data.GetBuffer(), blockStart))
                     {
-                        responseBuffer.Write(buffer, 0, bytesRead);
+                        break; // not an HTTP response header at all: treat everything as body
+                    }
+
+                    headerEnd = IndexOf(data.GetBuffer(), length, HeaderTerminator, scanFrom);
+                    if (headerEnd >= 0) break;
+                    scanFrom = Math.Max(blockStart, length - HeaderTerminator.Length + 1);
+
+                    if (length - blockStart > MaxHeaderBytes)
+                    {
+                        throw new ResponseTooLargeException("The server sent more than 64 KB of headers.");
+                    }
+
+                    if (endOfStream || !await ReadMoreAsync(stream, data, buffer, token))
+                    {
+                        endOfStream = true;
+                        break;
                     }
                 }
-                catch (IOException) when (responseBuffer.Length > 0)
+
+                if (headerEnd < 0)
                 {
-                    // Many servers reset the TLS connection instead of closing it cleanly; keep what we received
+                    // No recognisable header block (or the connection ended inside it): keep the old behaviour of
+                    // showing whatever arrived as an HTML body
+                    if (!endOfStream) endOfStream = await ReadToEndAsync(stream, data, buffer, token);
+                    if (data.Length - blockStart == 0)
+                    {
+                        throw new IOException("The server closed the connection without sending a response.");
+                    }
+                    return new HttpResponseParts
+                    {
+                        Kind = ResponseKind.Html,
+                        Body = Slice(data, blockStart, (int)data.Length - blockStart)
+                    };
                 }
 
-                return responseBuffer.ToArray();
+                HttpResponseParts parts = ParseHeaders(data.GetBuffer(), blockStart, headerEnd);
+                int bodyStart = headerEnd + HeaderTerminator.Length;
+
+                // 100 Continue / 103 Early Hints come before the real response on the same connection
+                if (parts.StatusCode >= 100 && parts.StatusCode < 200 && parts.StatusCode != 101)
+                {
+                    blockStart = bodyStart;
+                    continue;
+                }
+
+                // 2. Decide whether to read the body
+                if (IsRedirect(parts.StatusCode) && parts.Headers.ContainsKey("location"))
+                {
+                    parts.BodySkipped = true; // the redirect body is never shown
+                    return parts;
+                }
+
+                parts.Kind = Classify(parts);
+                if (parts.Kind == ResponseKind.Image || parts.Kind == ResponseKind.Download)
+                {
+                    parts.BodySkipped = true; // closing the connection stops the transfer
+                    return parts;
+                }
+
+                if (parts.Headers.TryGetValue("content-length", out string lengthText) &&
+                    long.TryParse(lengthText.Trim(), out long announced) && announced > MaxBodyBytes)
+                {
+                    throw new ResponseTooLargeException($"The page is {announced / (1024 * 1024):N0} MB, more than HomeNet will load ({MaxBodyBytes / (1024 * 1024)} MB).");
+                }
+
+                // 3. Read the body
+                if (!endOfStream) await ReadToEndAsync(stream, data, buffer, token, bodyStart);
+                parts.Body = Slice(data, bodyStart, (int)data.Length - bodyStart);
+                return parts;
             }
+        }
+
+        // Returns false at end of stream. A reset after some data arrived counts as the end: many servers reset the
+        // TLS connection instead of closing it cleanly.
+        private static async Task<bool> ReadMoreAsync(Stream stream, MemoryStream data, byte[] buffer, CancellationToken token)
+        {
+            int bytesRead;
+            try
+            {
+                bytesRead = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), token);
+            }
+            catch (IOException) when (data.Length > 0)
+            {
+                return false;
+            }
+
+            if (bytesRead <= 0) return false;
+            data.Write(buffer, 0, bytesRead);
+            return true;
+        }
+
+        private static async Task<bool> ReadToEndAsync(Stream stream, MemoryStream data, byte[] buffer, CancellationToken token, int bodyStart = 0)
+        {
+            while (await ReadMoreAsync(stream, data, buffer, token))
+            {
+                if (data.Length - bodyStart > MaxBodyBytes)
+                {
+                    throw new ResponseTooLargeException($"The page is larger than {MaxBodyBytes / (1024 * 1024)} MB, more than HomeNet will load.");
+                }
+            }
+            return true;
+        }
+
+        private static ResponseKind Classify(HttpResponseParts parts)
+        {
+            parts.Headers.TryGetValue("content-type", out string contentType);
+            string mediaType = GetMediaType(contentType);
+            bool isError = parts.StatusCode >= 400;
+
+            // Content-Disposition: attachment means "save this", whatever the type (but error pages are still shown)
+            if (!isError &&
+                parts.Headers.TryGetValue("content-disposition", out string disposition) &&
+                disposition.TrimStart().StartsWith("attachment", StringComparison.OrdinalIgnoreCase))
+            {
+                return ResponseKind.Download;
+            }
+
+            // No type at all: assume HTML, like the old behaviour (and what most such servers mean)
+            if (mediaType.Length == 0 || mediaType == "text/html" || mediaType == "application/xhtml+xml") return ResponseKind.Html;
+            if (TextMediaTypes.Contains(mediaType)) return ResponseKind.Text;
+            if (isError) return ResponseKind.Text; // a 404 sent as anything else: show it, don't save it
+            if (ImageMediaTypes.Contains(mediaType)) return ResponseKind.Image;
+            return ResponseKind.Download;
+        }
+
+        private static string GetMediaType(string contentType)
+        {
+            if (string.IsNullOrWhiteSpace(contentType)) return string.Empty;
+            int semicolon = contentType.IndexOf(';');
+            return (semicolon >= 0 ? contentType.Substring(0, semicolon) : contentType).Trim().ToLowerInvariant();
         }
 
         private sealed class HttpResponseParts
@@ -262,21 +493,14 @@ namespace HomeNet.Networking
             public readonly List<KeyValuePair<string, string>> HeaderLines = new List<KeyValuePair<string, string>>();
             public readonly Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public byte[] Body = Array.Empty<byte>();
+            public ResponseKind Kind = ResponseKind.Html;
+            public bool BodySkipped;
         }
 
-        private static HttpResponseParts ParseResponse(byte[] raw)
+        private static HttpResponseParts ParseHeaders(byte[] raw, int start, int headerEnd)
         {
             var parts = new HttpResponseParts();
-            int headerEnd = IndexOf(raw, HeaderTerminator, 0);
-
-            if (headerEnd < 0 || !StartsWithHttp(raw))
-            {
-                // No recognisable header block: treat everything as body
-                parts.Body = raw;
-                return parts;
-            }
-
-            string headerText = Encoding.Latin1.GetString(raw, 0, headerEnd);
+            string headerText = Encoding.Latin1.GetString(raw, start, headerEnd - start);
             string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
 
             parts.StatusLine = lines[0];
@@ -295,33 +519,19 @@ namespace HomeNet.Networking
                 string value = lines[i].Substring(colon + 1).Trim();
                 parts.HeaderLines.Add(new KeyValuePair<string, string>(name, value));
 
-                // Repeated headers (e.g. Set-Cookie) are joined, like HttpClient does
+                // Repeated headers are joined, like HttpClient does. Set-Cookie is read from HeaderLines instead.
                 parts.Headers[name] = parts.Headers.TryGetValue(name, out string existing) ? existing + ", " + value : value;
             }
 
-            int bodyStart = headerEnd + HeaderTerminator.Length;
-            parts.Body = new byte[raw.Length - bodyStart];
-            Buffer.BlockCopy(raw, bodyStart, parts.Body, 0, parts.Body.Length);
             return parts;
         }
 
-        // Rebuilds the header block without the headers that described the raw transfer
-        private static string BuildHeaderBlock(HttpResponseParts response)
+        private static byte[] Slice(MemoryStream data, int start, int length)
         {
-            var sb = new StringBuilder();
-            sb.Append(response.StatusLine).Append("\r\n");
-            foreach (var header in response.HeaderLines)
-            {
-                if (header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) ||
-                    header.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase) ||
-                    header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                sb.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
-            }
-            sb.Append("\r\n");
-            return sb.ToString();
+            if (length <= 0) return Array.Empty<byte>();
+            byte[] result = new byte[length];
+            Buffer.BlockCopy(data.GetBuffer(), start, result, 0, length);
+            return result;
         }
 
         private static bool IsRedirect(int statusCode)
@@ -337,7 +547,7 @@ namespace HomeNet.Networking
 
             while (pos < data.Length)
             {
-                int lineEnd = IndexOf(data, new[] { (byte)'\r', (byte)'\n' }, pos);
+                int lineEnd = IndexOf(data, data.Length, LineTerminator, pos);
                 if (lineEnd < 0) break;
 
                 string sizeLine = Encoding.ASCII.GetString(data, pos, lineEnd - pos);
@@ -382,15 +592,32 @@ namespace HomeNet.Networking
                 using (decompressor)
                 using (var output = new MemoryStream())
                 {
-                    decompressor.CopyTo(output);
+                    // Bounded copy: a few KB of gzip can expand to gigabytes
+                    byte[] buffer = new byte[81920];
+                    int read;
+                    while ((read = decompressor.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        output.Write(buffer, 0, read);
+                        if (output.Length > MaxDecodedBytes)
+                        {
+                            throw new ResponseTooLargeException($"The page expands to more than {MaxDecodedBytes / (1024 * 1024)} MB when decompressed, more than HomeNet will load.");
+                        }
+                    }
                     return output.ToArray();
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not ResponseTooLargeException)
             {
                 Console.WriteLine($"[Decompress Error] {contentEncoding}: {ex.Message}");
                 return body;
             }
+        }
+
+        // For bodies that didn't come over HTTP (local files): same charset rules as a downloaded page
+        internal static string DecodeText(byte[] body, string contentType = null)
+        {
+            Encoding encoding = DetectEncoding(body, contentType, out int bomLength);
+            return encoding.GetString(body, bomLength, body.Length - bomLength);
         }
 
         // Priority: byte order mark, then the Content-Type header, then <meta charset> in the first 2 KB, then UTF-8
@@ -466,14 +693,15 @@ namespace HomeNet.Networking
             }
         }
 
-        private static bool StartsWithHttp(byte[] data)
+        private static bool StartsWithHttp(byte[] data, int start)
         {
-            return data.Length >= 5 && data[0] == 'H' && data[1] == 'T' && data[2] == 'T' && data[3] == 'P' && data[4] == '/';
+            return data[start] == 'H' && data[start + 1] == 'T' && data[start + 2] == 'T' && data[start + 3] == 'P' && data[start + 4] == '/';
         }
 
-        private static int IndexOf(byte[] data, byte[] pattern, int start)
+        // Searches data[start..length) only; MemoryStream.GetBuffer() is usually longer than the data in it
+        private static int IndexOf(byte[] data, int length, byte[] pattern, int start)
         {
-            for (int i = start; i <= data.Length - pattern.Length; i++)
+            for (int i = Math.Max(0, start); i <= length - pattern.Length; i++)
             {
                 int j = 0;
                 while (j < pattern.Length && data[i + j] == pattern[j]) j++;

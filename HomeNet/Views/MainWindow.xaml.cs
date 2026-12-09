@@ -63,6 +63,13 @@ namespace HomeNet.Views
             InitializeSidebarTree();
             siteMapView.NodeClicked += ActivateSidebarNode;
             Loaded += MainWindow_Loaded;
+
+            // Files dropped anywhere on the window open in new tabs. Preview events, so the omnibox and the
+            // page viewer can't swallow the drop first; AllowDrop is inherited by every element in the window.
+            AllowDrop = true;
+            PreviewDragEnter += Window_PreviewDragOver;
+            PreviewDragOver += Window_PreviewDragOver;
+            PreviewDrop += Window_PreviewDrop;
             browserTabControl.SizeChanged += (sender, e) =>
             {
                 if (e.WidthChanged) ScheduleRelayout();
@@ -404,9 +411,10 @@ namespace HomeNet.Views
 
                 browserTabControl.Items.Remove(tabItem);
 
+                // Closing the last tab closes the browser, like other browsers
                 if (browserTabControl.Items.Count == 0)
                 {
-                    CreateNewTabWithHomeMenu();
+                    Close();
                 }
             }
         }
@@ -441,7 +449,7 @@ namespace HomeNet.Views
             searchBar.Focus();
             searchBar.SelectAll();
 
-            _ = LoadPageAsync(initialUrl, null, "GET", false, tabState);
+            _ = LoadPageAsync(initialUrl, null, "GET", null, tabState);
             return tabItem;
         }
 
@@ -495,8 +503,18 @@ namespace HomeNet.Views
                     // Capture the source tab and page BEFORE CreateNewTab switches the active tab
                     var sourceTab = ActiveTab;
                     string resolvedUrl = ResolveLinkUrl(url, sourceTab?.CurrentUrl);
+                    if (resolvedUrl != null && !MayOpenFromPage(resolvedUrl, sourceTab?.CurrentUrl))
+                    {
+                        e.Handled = true;
+                        return;
+                    }
 
-                    if (resolvedUrl != null)
+                    if (resolvedUrl != null && HomeNetEngine.IsNonWebScheme(resolvedUrl, out string scheme))
+                    {
+                        OpenNonWebLink(resolvedUrl, scheme);
+                        e.Handled = true;
+                    }
+                    else if (resolvedUrl != null)
                     {
                         CreateNewTab(resolvedUrl, resolvedUrl, sourceTab?.CurrentNode);
                         e.Handled = true;
@@ -522,9 +540,10 @@ namespace HomeNet.Views
             tab.Title = pageTitle;
             tab.CurrentUrl = url;
 
-            if (browserTabControl.SelectedItem is TabItem selectedTabItem && selectedTabItem.Tag == tab)
+            // Background tabs too, so a tab opened with middle-click shows its title once it has loaded
+            if (FindTabItem(tab) is TabItem tabItem)
             {
-                selectedTabItem.Header = pageTitle.Length > 20 ? pageTitle.Substring(0, 17) + "..." : pageTitle;
+                tabItem.Header = pageTitle.Length > 20 ? pageTitle.Substring(0, 17) + "..." : pageTitle;
             }
 
             // Only the node for this page gets renamed; the tab root keeps its own page's title
@@ -533,6 +552,11 @@ namespace HomeNet.Views
                 SetNodeHeader(pageNode, pageTitle, url);
                 ScheduleSiteMapRefresh();
             }
+        }
+
+        private TabItem FindTabItem(BrowserTabState tab)
+        {
+            return browserTabControl.Items.OfType<TabItem>().FirstOrDefault(item => item.Tag == tab);
         }
 
         private string ExtractHtmlTitle(string html)
@@ -623,7 +647,7 @@ namespace HomeNet.Views
                     }
                     else if (!string.IsNullOrEmpty(context.Url))
                     {
-                        _ = LoadPageAsync(context.Url, null, "GET", false, tabState, null, item);
+                        _ = LoadPageAsync(context.Url, null, "GET", null, tabState, null, item);
                     }
                 }
                 else
@@ -728,13 +752,15 @@ namespace HomeNet.Views
 
                 Hyperlink quickLink = new Hyperlink(new Run(StartPageLinks[i].Title));
                 quickLink.Command = new Commands.NavigationCommand(StartPageLinks[i].Url, async target => {
-                    await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
+                    await LoadPageAsync(target, null, "GET", null, tabState, tabState.RootNode);
                 });
                 linkP.Inlines.Add(quickLink);
             }
 
             tabState.Document.Blocks.Add(linkP);
             tabState.CurrentUrl = string.Empty;
+            tabState.ShowingError = false;
+            tabState.RetryLoad = null;
             searchBar.Text = string.Empty;
         }
 
@@ -782,10 +808,7 @@ namespace HomeNet.Views
                         break;
 
                     case Key.R:
-                        if (ActiveTab != null && !string.IsNullOrWhiteSpace(ActiveTab.CurrentUrl))
-                        {
-                            _ = LoadPageAsync(ActiveTab.CurrentUrl, null, "GET", true, ActiveTab);
-                        }
+                        ReloadActiveTab();
                         e.Handled = true;
                         break;
 
@@ -826,10 +849,12 @@ namespace HomeNet.Views
             }
             else if (e.Key == Key.F5)
             {
-                if (ActiveTab != null && !string.IsNullOrWhiteSpace(ActiveTab.CurrentUrl))
-                {
-                    _ = LoadPageAsync(ActiveTab.CurrentUrl, null, "GET", true, ActiveTab);
-                }
+                ReloadActiveTab();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape && ActiveTab != null && _loadingTabs.Contains(ActiveTab))
+            {
+                StopLoading(ActiveTab);
                 e.Handled = true;
             }
         }
@@ -866,7 +891,9 @@ namespace HomeNet.Views
 
             if (ActiveTab != null)
             {
-                searchBar.Text = ActiveTab.CurrentUrl ?? string.Empty;
+                // A tab that is still loading shows the address it is going to
+                string pending = _loadingTabs.Contains(ActiveTab) ? ActiveTab.PendingUrl : null;
+                searchBar.Text = pending ?? ActiveTab.CurrentUrl ?? string.Empty;
                 UpdateNavigationButtons();
 
                 if (ActiveTab.CurrentNode != null)
@@ -878,6 +905,12 @@ namespace HomeNet.Views
 
         private async void searchButton_Click(object sender, RoutedEventArgs e)
         {
+            if (ActiveTab != null && _loadingTabs.Contains(ActiveTab))
+            {
+                StopLoading(ActiveTab);
+                return;
+            }
+
             await ProcessOmniboxInputAsync(searchBar.Text);
         }
 
@@ -893,6 +926,13 @@ namespace HomeNet.Views
         {
             input = input.Trim();
             if (string.IsNullOrEmpty(input)) return;
+
+            // A path on disk (C:\..., "C:\..." from Explorer's Copy as path, \\server\share, file:///...)
+            if (LocalFileLoader.TryGetFileUrl(input, out string fileUrl))
+            {
+                await LoadPageAsync(fileUrl, null, "GET", null, ActiveTab);
+                return;
+            }
 
             string targetUrl = string.Empty;
             string method = "GET";
@@ -919,7 +959,7 @@ namespace HomeNet.Views
             }
 
             // Typed URLs and searches have no source page, so they nest under the tab root
-            await LoadPageAsync(targetUrl, postData, method, false, ActiveTab);
+            await LoadPageAsync(targetUrl, postData, method, null, ActiveTab);
         }
 
         // "example.com/page", "localhost:8080", "192.168.1.10" are addresses; anything with spaces or without a dot is a search
@@ -1003,37 +1043,109 @@ namespace HomeNet.Views
             }
         }
 
-        private async void backButton_Click(object sender, RoutedEventArgs e)
+        private void backButton_Click(object sender, RoutedEventArgs e)
         {
             var tab = ActiveTab;
-            if (tab != null && tab.HistoryIndex > 0)
+            if (tab != null) NavigateHistory(tab, tab.HistoryIndex - 1);
+        }
+
+        private void forwardButton_Click(object sender, RoutedEventArgs e)
+        {
+            var tab = ActiveTab;
+            if (tab != null) NavigateHistory(tab, tab.HistoryIndex + 1);
+        }
+
+        // Loads a history entry. HistoryIndex only moves once the load has finished (see LoadPageAsync),
+        // so a failed or cancelled Back no longer leaves the tab pointing at the wrong entry.
+        private void NavigateHistory(BrowserTabState tab, int index)
+        {
+            if (tab == null || index < 0 || index >= tab.History.Count) return;
+
+            HistoryEntry entry = tab.History[index];
+            if (!ConfirmResend(entry)) return;
+
+            _ = LoadPageAsync(entry.Url, entry.PostData, entry.Method, index, tab);
+        }
+
+        // Sending a form again can repeat what it did (an order, a post), so ask first, like other browsers.
+        // Omnibox searches are our own POSTs to the search engine and are safe to repeat.
+        private bool ConfirmResend(HistoryEntry entry)
+        {
+            if (!string.Equals(entry.Method, "POST", StringComparison.OrdinalIgnoreCase) || entry.PostData == null) return true;
+            if (NormalizeUrlForTree(entry.Url) == NormalizeUrlForTree(SearchEngineUrl)) return true;
+
+            MessageBoxResult answer = MessageBox.Show(this,
+                "This page was made from information you sent in a form. Send it again?\n\nAnything the form did, such as a purchase or a post, may happen twice.",
+                "Send form again?", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+            return answer == MessageBoxResult.Yes;
+        }
+
+        // F5 / Ctrl+R: retry a failed load, otherwise reload the history entry on screen
+        private void ReloadActiveTab()
+        {
+            var tab = ActiveTab;
+            if (tab == null) return;
+
+            if (tab.ShowingError && tab.RetryLoad != null)
             {
-                tab.HistoryIndex--;
-                HistoryEntry entry = tab.History[tab.HistoryIndex];
-                await LoadPageAsync(entry.Url, entry.PostData, entry.Method, true, tab);
+                _ = tab.RetryLoad();
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(tab.CurrentUrl)) return; // the Home menu
+
+            if (tab.HistoryIndex >= 0 && tab.HistoryIndex < tab.History.Count &&
+                NormalizeUrlForTree(tab.History[tab.HistoryIndex].Url) == NormalizeUrlForTree(tab.CurrentUrl))
+            {
+                NavigateHistory(tab, tab.HistoryIndex);
+                return;
+            }
+
+            _ = LoadPageAsync(tab.CurrentUrl, null, "GET", null, tab);
+        }
+
+        // Esc or the Stop button: cancel the load and keep the page that is on screen
+        private void StopLoading(BrowserTabState tab)
+        {
+            if (tab == null || !_loadingTabs.Contains(tab)) return;
+
+            tab.Cts?.Cancel();
+            _loadingTabs.Remove(tab);
+            tab.PendingUrl = null;
+
+            if (ActiveTab == tab)
+            {
+                UpdateLoadingUi();
+                searchBar.Text = tab.CurrentUrl ?? string.Empty;
             }
         }
 
-        private async void forwardButton_Click(object sender, RoutedEventArgs e)
-        {
-            var tab = ActiveTab;
-            if (tab != null && tab.HistoryIndex < tab.History.Count - 1)
-            {
-                tab.HistoryIndex++;
-                HistoryEntry entry = tab.History[tab.HistoryIndex];
-                await LoadPageAsync(entry.Url, entry.PostData, entry.Method, true, tab);
-            }
-        }
-
+        /// <param name="historyIndex">Back / Forward / Reload: the history entry being loaded. Null for a new navigation.</param>
         /// <param name="parentNode">Sidebar node of the page the navigation came from. Null means the tab root.</param>
         /// <param name="targetNode">An existing sidebar node to load into (sidebar clicks), instead of creating one.</param>
-        private async Task LoadPageAsync(string url, Dictionary<string, string> postData = null, string method = "GET", bool isHistoryNavigation = false, BrowserTabState targetTab = null, TreeViewItem parentNode = null, TreeViewItem targetNode = null)
+        private async Task LoadPageAsync(string url, Dictionary<string, string> postData = null, string method = "GET", int? historyIndex = null, BrowserTabState targetTab = null, TreeViewItem parentNode = null, TreeViewItem targetNode = null)
         {
             var tab = targetTab ?? ActiveTab;
             if (tab == null)
             {
                 var newTab = CreateNewTabWithHomeMenu();
                 tab = newTab.Tag as BrowserTabState;
+            }
+
+            // "Open with default app" / "Show in File Explorer" on a local file's info page
+            if (IsLocalFileAction(url))
+            {
+                RunLocalFileAction(url);
+                return;
+            }
+
+            bool isLocalFile = LocalFileLoader.IsFileUrl(url);
+
+            // mailto:, tel: and similar links never go over HTTP and leave the tab as it is
+            if (!isLocalFile && HomeNetEngine.IsNonWebScheme(url, out string scheme))
+            {
+                OpenNonWebLink(url, scheme);
+                return;
             }
 
             tab.Cts?.Cancel();
@@ -1051,33 +1163,53 @@ namespace HomeNet.Views
                 InvalidateScrollViewerCache();
 
                 _loadingTabs.Add(tab);
+                tab.PendingUrl = url;
                 if (ActiveTab == tab)
                 {
                     UpdateLoadingUi();
                     searchBar.Text = url;
                 }
-                tab.CurrentUrl = url;
 
+                // tab.CurrentUrl stays the page on screen until this load succeeds (Stop and middle-click rely on it)
                 HomeNetEngine engine = new HomeNetEngine(
                     statusMessage => renderFieldStatus(statusMessage),
-                    newUrl => {
+                    newUrl =>
+                    {
                         finalUrl = newUrl;
+                        if (!ReferenceEquals(tab.Cts, loadCts)) return;
+                        tab.PendingUrl = newUrl;
                         if (ActiveTab == tab)
                         {
                             searchBar.Text = newUrl;
                         }
-                        tab.CurrentUrl = newUrl;
                     }
                 );
 
                 // The token stops DNS, connect, TLS and the download itself when the tab navigates away or closes
-                string rawResponse = await engine.FetchPageAsync(url, postData, method, 0, cancellationToken);
+                HomeNetResponse response = isLocalFile
+                    ? await LocalFileLoader.LoadAsync(url, cancellationToken)
+                    : await engine.FetchPageAsync(url, postData, method, 0, cancellationToken);
                 TimeSpan fetchTime = timer.Elapsed;
-
                 cancellationToken.ThrowIfCancellationRequested();
+                finalUrl = response.Url ?? finalUrl;
 
-                int headerBodySplit = rawResponse.IndexOf("\r\n\r\n", StringComparison.Ordinal);
-                string htmlBody = headerBodySplit >= 0 ? rawResponse.Substring(headerBodySplit + 4) : rawResponse;
+                if (response.Kind == ResponseKind.Download)
+                {
+                    // A file, not a page: the tab keeps what it shows and the file goes to the Downloads folder
+                    if (ActiveTab == tab)
+                    {
+                        searchBar.Text = tab.CurrentUrl ?? string.Empty;
+                    }
+                    StartDownload(finalUrl, response);
+                    return;
+                }
+
+                string htmlBody = response.Kind switch
+                {
+                    ResponseKind.Image => BuildImagePage(finalUrl),
+                    ResponseKind.Text => BuildPlainTextPage(finalUrl, response.Text),
+                    _ => response.Text ?? string.Empty
+                };
 
                 string pageTitle = GetPageTitle(htmlBody, finalUrl);
 
@@ -1088,42 +1220,35 @@ namespace HomeNet.Views
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Resolve the sidebar node only after a successful fetch and parse, so failed or cancelled loads leave no nodes behind
-                TreeViewItem pageNode = ResolvePageNode(tab, finalUrl, pageTitle, method, isHistoryNavigation, parentNode, targetNode);
+                TreeViewItem pageNode = ResolvePageNode(tab, finalUrl, pageTitle, method, historyIndex, parentNode, targetNode);
                 SetCurrentNode(tab, pageNode);
 
                 Action<string, Dictionary<string, string>, string> onNavigate = async (clickedUrl, formData, httpMethod) =>
                 {
                     string targetUrl = ResolveLinkUrl(clickedUrl, finalUrl);
-                    if (targetUrl == null) return;
+                    if (targetUrl == null || !MayOpenFromPage(targetUrl, finalUrl)) return;
 
                     // pageNode is captured per rendered page, so the click nests under the page it was clicked on
-                    await LoadPageAsync(targetUrl, formData, httpMethod, false, tab, pageNode);
+                    await LoadPageAsync(targetUrl, formData, httpMethod, null, tab, pageNode);
                 };
 
-                parser.Render(parsedPage, tab.Document, onNavigate, cancellationToken);
+                try
+                {
+                    parser.Render(parsedPage, tab.Document, onNavigate, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // Reported as "couldn't display", not as a network error
+                    throw new PageRenderException(ex);
+                }
                 _renderedPages.AddOrUpdate(tab, new RenderedPage { Parser = parser, Page = parsedPage, OnNavigate = onNavigate, Token = cancellationToken });
 
                 LogPageTimings(finalUrl, htmlBody.Length, fetchTime, parsedPage, timer.Elapsed, tab);
 
+                tab.ShowingError = false;
+                tab.RetryLoad = null;
                 UpdateCurrentTabContent(pageTitle, finalUrl, tab, pageNode);
-
-                if (!isHistoryNavigation)
-                {
-                    if (tab.HistoryIndex < tab.History.Count - 1 && tab.HistoryIndex >= 0)
-                    {
-                        tab.History.RemoveRange(tab.HistoryIndex + 1, tab.History.Count - (tab.HistoryIndex + 1));
-                    }
-
-                    tab.History.Add(new HistoryEntry
-                    {
-                        Url = finalUrl,
-                        Method = method,
-                        PostData = postData,
-                        Node = pageNode
-                    });
-                    tab.HistoryIndex = tab.History.Count - 1;
-                }
-
+                RecordHistory(tab, finalUrl, method, postData, pageNode, historyIndex);
                 UpdateNavigationButtons();
             }
             catch (OperationCanceledException)
@@ -1132,12 +1257,14 @@ namespace HomeNet.Views
             }
             catch (Exception ex)
             {
-                // A load that was already replaced by a newer one must not overwrite that page with its error
+                // A load that was already replaced by a newer one (or stopped) must not overwrite the page with its error
                 if (!cancellationToken.IsCancellationRequested)
                 {
-                    _renderedPages.Remove(tab);
-                    tab.Document.Blocks.Clear();
-                    tab.Document.Blocks.Add(new Paragraph(new Run($"Network Error: {ex.Message}")));
+                    // Like other browsers, a failed navigation gets its own history entry, so Back returns to the
+                    // page before it and Reload / "Try again" repeats exactly this request
+                    int entryIndex = RecordHistory(tab, finalUrl, method, postData, null, historyIndex);
+                    ShowErrorPage(tab, finalUrl, ex, () => LoadPageAsync(url, postData, method, entryIndex, tab, parentNode, targetNode));
+                    UpdateNavigationButtons();
                 }
             }
             finally
@@ -1146,6 +1273,7 @@ namespace HomeNet.Views
                 if (ReferenceEquals(tab.Cts, loadCts))
                 {
                     _loadingTabs.Remove(tab);
+                    tab.PendingUrl = null;
                     if (ActiveTab == tab)
                     {
                         UpdateLoadingUi();
@@ -1154,12 +1282,309 @@ namespace HomeNet.Views
             }
         }
 
-        // Search bar and progress bar reflect whether the tab on screen is loading
+        // New navigation: drop the forward entries and append. History navigation: move to that entry.
+        // Returns the index of the entry now on screen.
+        private static int RecordHistory(BrowserTabState tab, string url, string method, Dictionary<string, string> postData, TreeViewItem node, int? historyIndex)
+        {
+            if (historyIndex.HasValue && historyIndex.Value >= 0 && historyIndex.Value < tab.History.Count)
+            {
+                HistoryEntry entry = tab.History[historyIndex.Value];
+                entry.Url = url;          // the address after redirects
+                if (node != null) entry.Node = node;
+                tab.HistoryIndex = historyIndex.Value;
+                return tab.HistoryIndex;
+            }
+
+            if (tab.HistoryIndex < tab.History.Count - 1 && tab.HistoryIndex >= 0)
+            {
+                tab.History.RemoveRange(tab.HistoryIndex + 1, tab.History.Count - (tab.HistoryIndex + 1));
+            }
+
+            tab.History.Add(new HistoryEntry
+            {
+                Url = url,
+                Method = method,
+                PostData = postData,
+                Node = node
+            });
+            tab.HistoryIndex = tab.History.Count - 1;
+            return tab.HistoryIndex;
+        }
+
+        // Replaces the tab's content with a readable error page and a "Try again" link
+        private void ShowErrorPage(BrowserTabState tab, string url, Exception error, Func<Task> retry)
+        {
+            _renderedPages.Remove(tab);
+
+            string host = Uri.TryCreate(url, UriKind.Absolute, out Uri uri) ? uri.Host : url;
+            (string heading, string explanation) = DescribeError(error, host);
+
+            FlowDocument doc = tab.Document;
+            doc.Blocks.Clear();
+            doc.Background = Brushes.White;
+            doc.Foreground = Brushes.Black;
+
+            var headingParagraph = new Paragraph(new Run(heading))
+            {
+                FontSize = 22,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 30, 0, 10)
+            };
+            doc.Blocks.Add(headingParagraph);
+
+            doc.Blocks.Add(new Paragraph(new Run(explanation)) { FontSize = 14, Margin = new Thickness(0, 0, 0, 10) });
+            doc.Blocks.Add(new Paragraph(new Run(url)) { FontSize = 12, Foreground = Brushes.Gray, Margin = new Thickness(0, 0, 0, 20) });
+
+            var retryLink = new Hyperlink(new Run("Try again"))
+            {
+                Command = new Commands.NavigationCommand(url, target => { _ = retry(); })
+            };
+            doc.Blocks.Add(new Paragraph(retryLink) { FontSize = 14, Margin = new Thickness(0, 0, 0, 30) });
+
+            Exception detail = error is PageRenderException ? error.InnerException ?? error : error;
+            doc.Blocks.Add(new Paragraph(new Run($"{detail.GetType().Name}: {detail.Message}"))
+            {
+                FontSize = 11,
+                Foreground = Brushes.Gray
+            });
+
+            tab.ShowingError = true;
+            tab.RetryLoad = retry;
+            UpdateCurrentTabContent(host, url, tab, null);
+
+            if (ActiveTab == tab)
+            {
+                searchBar.Text = url;
+            }
+        }
+
+        private static (string Heading, string Explanation) DescribeError(Exception error, string host)
+        {
+            switch (error)
+            {
+                case PageRenderException:
+                    return ("HomeNet couldn't display this page",
+                            "The page downloaded, but the renderer ran into an error while laying it out.");
+                case TimeoutException:
+                    return ($"{host} took too long to respond",
+                            "The server didn't answer within 30 seconds. It may be down or overloaded.");
+                case System.Security.Authentication.AuthenticationException:
+                    return ("This connection isn't secure",
+                            $"HomeNet couldn't set up a trusted connection to {host}, so it didn't load the page. The certificate may be invalid or expired, or something may be intercepting the connection.");
+                case ResponseTooLargeException:
+                    return ("This page is too large", error.Message);
+                case NotSupportedException:
+                    return ("HomeNet can't open this address", error.Message);
+                case UriFormatException:
+                    return ("That address isn't valid", error.Message);
+            }
+
+            if ((error as System.Net.Sockets.SocketException ?? error.InnerException as System.Net.Sockets.SocketException) is System.Net.Sockets.SocketException socketError)
+            {
+                switch (socketError.SocketErrorCode)
+                {
+                    case System.Net.Sockets.SocketError.HostNotFound:
+                    case System.Net.Sockets.SocketError.NoData:
+                    case System.Net.Sockets.SocketError.TryAgain:
+                        return ($"Can't find {host}",
+                                "The address couldn't be looked up. Check the spelling, or your internet connection.");
+                    case System.Net.Sockets.SocketError.ConnectionRefused:
+                        return ($"{host} refused to connect",
+                                "The server is reachable but isn't accepting connections on this port.");
+                    case System.Net.Sockets.SocketError.NetworkDown:
+                    case System.Net.Sockets.SocketError.NetworkUnreachable:
+                    case System.Net.Sockets.SocketError.HostUnreachable:
+                        return ("You seem to be offline", "HomeNet couldn't reach the network. Check your connection.");
+                    case System.Net.Sockets.SocketError.ConnectionReset:
+                        return ($"The connection to {host} was reset", "The server closed the connection before the page arrived.");
+                }
+            }
+
+            if (error is System.IO.IOException)
+            {
+                return ($"The connection to {host} broke", error.Message);
+            }
+
+            return ("Couldn't load this page", error.Message);
+        }
+
+        // Shown when a link points at an image rather than a page
+        private static string BuildImagePage(string url)
+        {
+            string name = System.Net.WebUtility.HtmlEncode(GetFileNameFromUrl(url));
+            string src = System.Net.WebUtility.HtmlEncode(url);
+            return $"<!DOCTYPE html><html><head><title>{name}</title></head><body style=\"margin:0;text-align:center\"><img src=\"{src}\" alt=\"{name}\"></body></html>";
+        }
+
+        // text/plain, JSON, XML and non-HTML error bodies are shown as they are
+        private static string BuildPlainTextPage(string url, string text)
+        {
+            string name = System.Net.WebUtility.HtmlEncode(GetFileNameFromUrl(url));
+            string body = System.Net.WebUtility.HtmlEncode(text ?? string.Empty);
+            return $"<!DOCTYPE html><html><head><title>{name}</title></head><body><pre style=\"white-space:pre-wrap\">{body}</pre></body></html>";
+        }
+
+        private static string GetFileNameFromUrl(string url)
+        {
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri uri))
+            {
+                string last = Uri.UnescapeDataString(uri.Segments.LastOrDefault() ?? string.Empty).Trim('/');
+                return last.Length > 0 ? last : uri.Host;
+            }
+            return url ?? string.Empty;
+        }
+
+        // Saves a non-page response to Downloads in the background and says so when it's done
+        private async void StartDownload(string url, HomeNetResponse response)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out Uri uri)) return;
+
+            string size = response.ContentLength.HasValue ? $" ({FormatBytes(response.ContentLength.Value)})" : string.Empty;
+            Debug.WriteLine($"[HomeNet download] {url}{size}");
+
+            try
+            {
+                string path = await DownloadManager.DownloadAsync(uri);
+
+                MessageBoxResult answer = MessageBox.Show(this,
+                    $"Saved {System.IO.Path.GetFileName(path)}{size} to your Downloads folder.\n\nShow it in File Explorer?",
+                    "Download complete", MessageBoxButton.YesNo, MessageBoxImage.Information);
+
+                if (answer == MessageBoxResult.Yes)
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Couldn't download {uri.Host}{uri.AbsolutePath}\n\n{ex.Message}",
+                    "Download failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private static string FormatBytes(long bytes)
+        {
+            if (bytes >= 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024 * 1024):0.0} GB";
+            if (bytes >= 1024 * 1024) return $"{bytes / (1024.0 * 1024):0.0} MB";
+            if (bytes >= 1024) return $"{bytes / 1024.0:0} KB";
+            return $"{bytes} bytes";
+        }
+
+        // mailto: / tel: go to the app Windows has registered for them, after asking. Other schemes are ignored.
+        private void OpenNonWebLink(string url, string scheme)
+        {
+            if ((scheme is "mailto" or "tel" or "sms" or "callto") && Uri.TryCreate(url, UriKind.Absolute, out Uri uri))
+            {
+                MessageBoxResult answer = MessageBox.Show(this, $"Open this link in another app?\n\n{uri.AbsoluteUri}",
+                    "Open external link", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return;
+
+                try
+                {
+                    Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, $"No app is set up to open {scheme}: links.\n\n{ex.Message}",
+                        "HomeNet", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                return;
+            }
+
+            Debug.WriteLine($"[HomeNet] Ignored {scheme}: link {url}");
+        }
+
+        private const int MaxDroppedFiles = 20;
+
+        private void Window_PreviewDragOver(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effects = DragDropEffects.Copy;
+                e.Handled = true;
+            }
+        }
+
+        // Every dropped file or folder opens in its own new tab, whatever kind of file it is
+        private void Window_PreviewDrop(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
+            e.Handled = true;
+            Activate();
+
+            foreach (string path in paths.Take(MaxDroppedFiles))
+            {
+                if (LocalFileLoader.TryGetFileUrl(path, out string fileUrl))
+                {
+                    string name = System.IO.Path.GetFileName(path.TrimEnd('\\', '/'));
+                    CreateNewTab(fileUrl, string.IsNullOrEmpty(name) ? path : name);
+                }
+            }
+        }
+
+        private static bool IsLocalFileAction(string url)
+        {
+            return url != null &&
+                   (url.StartsWith(LocalFileLoader.OpenActionPrefix, StringComparison.OrdinalIgnoreCase) ||
+                    url.StartsWith(LocalFileLoader.RevealActionPrefix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Web pages must not open files on the user's disk (like every browser). Only a page that was itself
+        // opened from disk (a dropped HTML file, a folder listing, a file info page) may link to local files.
+        private static bool MayOpenFromPage(string targetUrl, string sourcePageUrl)
+        {
+            bool targetIsLocal = LocalFileLoader.IsFileUrl(targetUrl) || IsLocalFileAction(targetUrl);
+            return !targetIsLocal || LocalFileLoader.IsFileUrl(sourcePageUrl);
+        }
+
+        private void RunLocalFileAction(string url)
+        {
+            bool open = url.StartsWith(LocalFileLoader.OpenActionPrefix, StringComparison.OrdinalIgnoreCase);
+            string fileUrl = url.Substring(open ? LocalFileLoader.OpenActionPrefix.Length : LocalFileLoader.RevealActionPrefix.Length);
+
+            string path;
+            try
+            {
+                path = LocalFileLoader.ToLocalPath(fileUrl);
+            }
+            catch (UriFormatException)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!open)
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+                    return;
+                }
+
+                if (LocalFileLoader.IsExecutable(path))
+                {
+                    MessageBoxResult answer = MessageBox.Show(this,
+                        $"{System.IO.Path.GetFileName(path)} can run programs on your computer. Only open it if you trust where it came from.\n\nOpen it anyway?",
+                        "Open program?", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    if (answer != MessageBoxResult.Yes) return;
+                }
+
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Couldn't open {path}\n\n{ex.Message}", "HomeNet", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+
+        // Search button doubles as Stop while the tab on screen is loading. The omnibox stays usable, so typing a
+        // new address during a slow load simply replaces it.
         private void UpdateLoadingUi()
         {
             bool loading = ActiveTab != null && _loadingTabs.Contains(ActiveTab);
-            searchButton.IsEnabled = !loading;
-            searchBar.IsEnabled = !loading;
+            searchButton.IsEnabled = true;
+            searchBar.IsEnabled = true;
+            searchButton.Content = loading ? "Stop" : "Search";
+            searchButton.ToolTip = loading ? "Stop loading (Esc)" : null;
             loadingProgressBar.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -1190,7 +1615,7 @@ namespace HomeNet.Views
         }
 
         // Decides which sidebar node a successfully loaded page belongs to.
-        private TreeViewItem ResolvePageNode(BrowserTabState tab, string pageUrl, string pageTitle, string method, bool isHistoryNavigation, TreeViewItem parentNode, TreeViewItem targetNode)
+        private TreeViewItem ResolvePageNode(BrowserTabState tab, string pageUrl, string pageTitle, string method, int? historyIndex, TreeViewItem parentNode, TreeViewItem targetNode)
         {
             // Sidebar click: reuse the clicked node
             if (targetNode != null)
@@ -1199,11 +1624,11 @@ namespace HomeNet.Views
             }
 
             // Back / Forward / Reload: return to the node stored with the history entry
-            if (isHistoryNavigation &&
-                tab.HistoryIndex >= 0 && tab.HistoryIndex < tab.History.Count &&
-                tab.History[tab.HistoryIndex].Node != null)
+            if (historyIndex.HasValue &&
+                historyIndex.Value >= 0 && historyIndex.Value < tab.History.Count &&
+                tab.History[historyIndex.Value].Node != null)
             {
-                return tab.History[tab.HistoryIndex].Node;
+                return tab.History[historyIndex.Value].Node;
             }
 
             if (tab.RootNode == null)
@@ -1213,7 +1638,8 @@ namespace HomeNet.Views
 
             // First page of a tab opened directly on a URL: the tab root IS that page
             bool rootIsHomeMenu = tab.RootNode.Tag is PageNodeContext rootCtx && rootCtx.Url == HomeMenuUrl;
-            if (parentNode == null && tab.History.Count == 0 && !rootIsHomeMenu)
+            // (failed loads leave history entries without a node, so they don't count as a first page)
+            if (parentNode == null && tab.History.All(entry => entry.Node == null) && !rootIsHomeMenu)
             {
                 return tab.RootNode;
             }
@@ -1345,6 +1771,12 @@ namespace HomeNet.Views
         {
 
         }
+    }
+
+    // A page that downloaded fine but failed to render, so the error page doesn't call it a network error
+    internal sealed class PageRenderException : Exception
+    {
+        public PageRenderException(Exception inner) : base(inner.Message, inner) { }
     }
 
     public class PageNodeContext

@@ -17,29 +17,10 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using HomeNet.Networking;
 
 namespace HomeNet.Parsing
 {
-    // One HttpClient for every sub-resource (images, stylesheets). Creating a client per request exhausts sockets.
-    internal static class SharedHttp
-    {
-        public static readonly HttpClient Client = Create();
-
-        public static string GetUserAgent()
-        {
-            string version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(2) ?? "0.1";
-            return $"HomeNet/{version}";
-        }
-
-        private static HttpClient Create()
-        {
-            var handler = new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All };
-            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
-            client.DefaultRequestHeaders.UserAgent.ParseAdd(GetUserAgent());
-            return client;
-        }
-    }
-
     // Walks a DomNode tree and builds WPF FlowDocument content from it.
     // Block-level elements become Paragraph / Section / List / Table, inline elements become Run / Span / Bold /
     // Italic / Hyperlink / LineBreak, and images and form controls are hosted in InlineUIContainers.
@@ -117,6 +98,9 @@ namespace HomeNet.Parsing
         private int _formCounter;
         private readonly double _viewportWidth;
         private readonly double _pixelsPerDip;
+
+        // Only a page opened from disk may show images from disk; a web page must not read local files
+        private readonly bool _allowLocalFiles;
         // Replaced in Render with the page's own font
         private Typeface _regularTypeface = new Typeface(SystemFonts.MessageFontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
         private Typeface _boldTypeface = new Typeface(SystemFonts.MessageFontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
@@ -128,6 +112,7 @@ namespace HomeNet.Parsing
             _css = new CssRuleIndex(rules ?? new List<CssRule>());
             _onNavigate = onNavigate;
             _basePageUrl = basePageUrl ?? string.Empty;
+            _allowLocalFiles = LocalFileLoader.IsFileUrl(_basePageUrl);
             _cancellationToken = cancellationToken;
             _viewportWidth = viewportWidth > 0 ? viewportWidth : FallbackViewportWidth;
 
@@ -3199,19 +3184,24 @@ namespace HomeNet.Parsing
         {
             if (!_imageCache.TryGetValue(url, out Task<BitmapSource> task))
             {
-                task = DownloadAndDecodeAsync(url, _imageDecodeWidth, _cancellationToken);
+                task = DownloadAndDecodeAsync(url, _imageDecodeWidth, _allowLocalFiles, _cancellationToken);
                 _imageCache[url] = task;
             }
             return task;
         }
 
-        private static async Task<BitmapSource> DownloadAndDecodeAsync(string url, int maxDecodeWidth, CancellationToken cancellationToken)
+        private static async Task<BitmapSource> DownloadAndDecodeAsync(string url, int maxDecodeWidth, bool allowLocalFiles, CancellationToken cancellationToken)
         {
             byte[] bytes;
 
             if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
             {
                 bytes = DecodeDataUri(url);
+            }
+            else if (LocalFileLoader.IsFileUrl(url))
+            {
+                if (!allowLocalFiles) return null;
+                bytes = await File.ReadAllBytesAsync(new Uri(url).LocalPath, cancellationToken).ConfigureAwait(false);
             }
             else
             {
