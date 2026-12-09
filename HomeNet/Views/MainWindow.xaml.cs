@@ -2,6 +2,7 @@
 using HomeNet.Parsing;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -19,6 +20,16 @@ namespace HomeNet.Views
         private ScrollViewer _cachedScrollViewer = null;
         private TreeViewItem _sessionRoot;
         private const string HomeMenuUrl = "HomeMenu";
+
+        // Browser settings: the search engine for omnibox searches (POST form field) and the start page's quick links
+        private const string SearchEngineUrl = "https://html.duckduckgo.com/lite/";
+        private const string SearchQueryField = "q";
+        private static readonly (string Title, string Url)[] StartPageLinks =
+        {
+            ("DuckDuckGo Lite - Recommended Search Engine", SearchEngineUrl),
+            ("Wikipedia — The Free Encyclopedia", "https://www.wikipedia.org/"),
+            ("Svend's portfolio - Most Simple Test Case", "https://svend233.github.io/")
+        };
         private const int MaxTreeHeaderLength = 34;
         private const double SiteMapSidebarWidth = 460;
 
@@ -27,6 +38,10 @@ namespace HomeNet.Views
         private bool _siteMapMode;
         private bool _siteMapRefreshQueued;
         private double _sidebarWidthBeforeMap = 220;
+
+        // Tabs with a page load in flight. The search bar / progress bar follow the ACTIVE tab's state,
+        // so switching tabs mid-load can no longer leave the search bar disabled.
+        private readonly HashSet<BrowserTabState> _loadingTabs = new HashSet<BrowserTabState>();
 
         public MainWindow()
         {
@@ -223,6 +238,7 @@ namespace HomeNet.Views
                     _sidebarWidthBeforeMap = SidebarColumn.Width.Value;
                 }
                 SidebarColumn.Width = new GridLength(Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth));
+                sidebarSplitter.Visibility = Visibility.Visible;
 
                 sidebarTreeView.Visibility = Visibility.Collapsed;
                 siteMapView.Visibility = Visibility.Visible;
@@ -269,7 +285,9 @@ namespace HomeNet.Views
 
             if (href.StartsWith("//"))
             {
-                href = "https:" + href;
+                // Protocol-relative links use the scheme of the page they're on
+                string scheme = Uri.TryCreate(basePageUrl, UriKind.Absolute, out Uri pageUri) ? pageUri.Scheme : Uri.UriSchemeHttps;
+                href = scheme + ":" + href;
             }
 
             if (Uri.TryCreate(href, UriKind.Absolute, out Uri absoluteUri))
@@ -343,6 +361,7 @@ namespace HomeNet.Views
                 {
                     tabState.Cts?.Cancel(); // Cancel any background HTTP requests
                     tabState.Cts?.Dispose();
+                    _loadingTabs.Remove(tabState);
 
                     if (tabState.RootNode != null)
                     {
@@ -602,14 +621,34 @@ namespace HomeNet.Views
 
         private void ToggleSidebar_Click(object sender, RoutedEventArgs e)
         {
-            // Toggle sidebar width between 220px and 0px (collapsing/expanding)
-            if (SidebarColumn.Width.Value > 0)
+            bool isOpen = SidebarColumn.Width.Value > 0;
+            SetSidebarOpen(!isOpen);
+        }
+
+        // Opens or fully closes the sidebar. Closed means zero width and a collapsed splitter, so it takes no space.
+        private void SetSidebarOpen(bool open)
+        {
+            if (open)
             {
-                SidebarColumn.Width = new GridLength(0);
+                double width = _siteMapMode ? Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth) : _sidebarWidthBeforeMap;
+                SidebarColumn.Width = new GridLength(width);
+                sidebarSplitter.Visibility = Visibility.Visible;
+
+                if (ActiveTab?.CurrentNode != null)
+                {
+                    FocusTreeOnNode(ActiveTab.CurrentNode);
+                }
             }
             else
             {
-                SidebarColumn.Width = new GridLength(_siteMapMode ? Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth) : _sidebarWidthBeforeMap);
+                // Remember a width the user dragged to (map mode uses its own wider size)
+                if (!_siteMapMode && SidebarColumn.Width.Value > 0)
+                {
+                    _sidebarWidthBeforeMap = SidebarColumn.Width.Value;
+                }
+
+                SidebarColumn.Width = new GridLength(0);
+                sidebarSplitter.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -660,23 +699,20 @@ namespace HomeNet.Views
             linkP.FontSize = 14;
             linkP.Margin = new Thickness(20, 0, 0, 0);
 
-            Hyperlink searchLink = new Hyperlink(new Run("DuckDuckGo Lite - Recommended Search Engine\n"));
-            searchLink.Command = new Commands.NavigationCommand("https://html.duckduckgo.com/lite/", async target => {
-                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
-            });
-            linkP.Inlines.Add(searchLink);
+            for (int i = 0; i < StartPageLinks.Length; i++)
+            {
+                if (i > 0)
+                {
+                    linkP.Inlines.Add(new LineBreak());
+                    linkP.Inlines.Add(new LineBreak());
+                }
 
-            Hyperlink wikiLink = new Hyperlink(new Run("\nWikipedia — The Free Encyclopedia\n"));
-            wikiLink.Command = new Commands.NavigationCommand("https://www.wikipedia.org/", async target => {
-                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
-            });
-            linkP.Inlines.Add(wikiLink);
-
-            Hyperlink svendLink = new Hyperlink(new Run("\nSvend's portfolio - Most Simple Test Case\n"));
-            svendLink.Command = new Commands.NavigationCommand("https://svend233.github.io/", async target => {
-                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
-            });
-            linkP.Inlines.Add(svendLink);
+                Hyperlink quickLink = new Hyperlink(new Run(StartPageLinks[i].Title));
+                quickLink.Command = new Commands.NavigationCommand(StartPageLinks[i].Url, async target => {
+                    await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
+                });
+                linkP.Inlines.Add(quickLink);
+            }
 
             tabState.Document.Blocks.Add(linkP);
             tabState.CurrentUrl = string.Empty;
@@ -785,6 +821,8 @@ namespace HomeNet.Views
 
             InvalidateScrollViewerCache();
 
+            UpdateLoadingUi();
+
             if (ActiveTab != null)
             {
                 searchBar.Text = ActiveTab.CurrentUrl ?? string.Empty;
@@ -824,22 +862,54 @@ namespace HomeNet.Views
             {
                 targetUrl = input;
             }
-            else if (input.Contains(".") && !input.Contains(" ") && !input.EndsWith("."))
+            else if (LooksLikeAddress(input, out bool isLocal))
             {
-                targetUrl = "https://" + input;
+                // Local machines and IP addresses usually don't have certificates, so they default to plain HTTP
+                targetUrl = (isLocal ? "http://" : "https://") + input;
             }
             else
             {
-                targetUrl = "https://html.duckduckgo.com/lite/";
+                targetUrl = SearchEngineUrl;
                 method = "POST";
                 postData = new Dictionary<string, string>
                 {
-                    { "q", input }
+                    { SearchQueryField, input }
                 };
             }
 
             // Typed URLs and searches have no source page, so they nest under the tab root
             await LoadPageAsync(targetUrl, postData, method, false, ActiveTab);
+        }
+
+        // "example.com/page", "localhost:8080", "192.168.1.10" are addresses; anything with spaces or without a dot is a search
+        private static bool LooksLikeAddress(string input, out bool isLocal)
+        {
+            isLocal = false;
+            if (input.Any(char.IsWhiteSpace)) return false;
+            if (!Uri.TryCreate("http://" + input, UriKind.Absolute, out Uri uri)) return false;
+
+            string host = uri.Host;
+            if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                System.Net.IPAddress.TryParse(host.Trim('[', ']'), out _))
+            {
+                isLocal = true;
+                return true;
+            }
+
+            return host.Contains('.') && !host.EndsWith(".") && !host.StartsWith(".");
+        }
+
+        // Size of the page area, so pages lay out for the real window (@media rules, table widths, image sizes)
+        private Size GetViewportSize(BrowserTabState tab)
+        {
+            FlowDocumentScrollViewer viewer = browserTabControl.Items.OfType<TabItem>().FirstOrDefault(item => item.Tag == tab)?.Content as FlowDocumentScrollViewer;
+            if (viewer == null || viewer.ActualWidth <= 0) viewer = ActiveViewer;
+
+            if (viewer != null && viewer.ActualWidth > 0)
+            {
+                return new Size(viewer.ActualWidth, viewer.ActualHeight);
+            }
+            return new Size(ActualWidth, ActualHeight);
         }
 
         private async void backButton_Click(object sender, RoutedEventArgs e)
@@ -877,8 +947,10 @@ namespace HomeNet.Views
 
             tab.Cts?.Cancel();
             tab.Cts?.Dispose();
-            tab.Cts = new CancellationTokenSource();
-            var cancellationToken = tab.Cts.Token;
+            var loadCts = new CancellationTokenSource();
+            tab.Cts = loadCts;
+            var cancellationToken = loadCts.Token;
+            var timer = Stopwatch.StartNew();
 
             // Tracks the URL after any redirects, so the tree and relative links use the real page address
             string finalUrl = url;
@@ -887,10 +959,12 @@ namespace HomeNet.Views
             {
                 InvalidateScrollViewerCache();
 
-                searchButton.IsEnabled = false;
-                searchBar.IsEnabled = false;
-                loadingProgressBar.Visibility = Visibility.Visible;
-                searchBar.Text = url;
+                _loadingTabs.Add(tab);
+                if (ActiveTab == tab)
+                {
+                    UpdateLoadingUi();
+                    searchBar.Text = url;
+                }
                 tab.CurrentUrl = url;
 
                 HomeNetEngine engine = new HomeNetEngine(
@@ -905,7 +979,9 @@ namespace HomeNet.Views
                     }
                 );
 
-                string rawResponse = await engine.FetchPageAsync(url, postData, method);
+                // The token stops DNS, connect, TLS and the download itself when the tab navigates away or closes
+                string rawResponse = await engine.FetchPageAsync(url, postData, method, 0, cancellationToken);
+                TimeSpan fetchTime = timer.Elapsed;
 
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -914,20 +990,26 @@ namespace HomeNet.Views
 
                 string pageTitle = GetPageTitle(htmlBody, finalUrl);
 
-                // Resolve the sidebar node only after a successful fetch, so failed or cancelled loads leave no nodes behind
+                // Parse HTML and wait for stylesheets without blocking the window
+                HomeNetParser parser = new HomeNetParser();
+                Size viewport = GetViewportSize(tab);
+                ParsedPage parsedPage = await parser.ParseAsync(htmlBody, finalUrl, cancellationToken, viewport.Width, viewport.Height);
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Resolve the sidebar node only after a successful fetch and parse, so failed or cancelled loads leave no nodes behind
                 TreeViewItem pageNode = ResolvePageNode(tab, finalUrl, pageTitle, method, isHistoryNavigation, parentNode, targetNode);
                 SetCurrentNode(tab, pageNode);
 
-                HomeNetParser parser = new HomeNetParser();
-
-                parser.BuildFlowDocumentFromHtml(htmlBody, tab.Document, async (clickedUrl, formData, httpMethod) =>
+                parser.Render(parsedPage, tab.Document, async (clickedUrl, formData, httpMethod) =>
                 {
                     string targetUrl = ResolveLinkUrl(clickedUrl, finalUrl);
                     if (targetUrl == null) return;
 
                     // pageNode is captured per rendered page, so the click nests under the page it was clicked on
                     await LoadPageAsync(targetUrl, formData, httpMethod, false, tab, pageNode);
-                }, finalUrl);
+                }, cancellationToken);
+
+                LogPageTimings(finalUrl, htmlBody.Length, fetchTime, parsedPage, timer.Elapsed, tab);
 
                 UpdateCurrentTabContent(pageTitle, finalUrl, tab, pageNode);
 
@@ -956,18 +1038,60 @@ namespace HomeNet.Views
             }
             catch (Exception ex)
             {
-                tab.Document.Blocks.Clear();
-                tab.Document.Blocks.Add(new Paragraph(new Run($"Network Error: {ex.Message}")));
+                // A load that was already replaced by a newer one must not overwrite that page with its error
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    tab.Document.Blocks.Clear();
+                    tab.Document.Blocks.Add(new Paragraph(new Run($"Network Error: {ex.Message}")));
+                }
             }
             finally
             {
-                if (ActiveTab == tab)
+                // A newer load on this tab replaced tab.Cts; only the latest load may clear the loading state
+                if (ReferenceEquals(tab.Cts, loadCts))
                 {
-                    searchButton.IsEnabled = true;
-                    searchBar.IsEnabled = true;
-                    loadingProgressBar.Visibility = Visibility.Collapsed;
+                    _loadingTabs.Remove(tab);
+                    if (ActiveTab == tab)
+                    {
+                        UpdateLoadingUi();
+                    }
                 }
             }
+        }
+
+        // Search bar and progress bar reflect whether the tab on screen is loading
+        private void UpdateLoadingUi()
+        {
+            bool loading = ActiveTab != null && _loadingTabs.Contains(ActiveTab);
+            searchButton.IsEnabled = !loading;
+            searchBar.IsEnabled = !loading;
+            loadingProgressBar.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // Writes one line per page load to the Visual Studio Output window (Debug builds), e.g.
+        // [HomeNet perf] en.wikipedia.org 412 KB | fetch 640 ms | html 85 ms | css 3 files, wait 310 ms, parse 120 ms | build 450 ms | layout 900 ms | total 2505 ms
+        // "layout" is WPF measuring and drawing the new document; it is only measured for the tab on screen.
+        private void LogPageTimings(string url, int htmlLength, TimeSpan fetchTime, ParsedPage page, TimeSpan elapsedBeforeLayout, BrowserTabState tab)
+        {
+            string host = Uri.TryCreate(url, UriKind.Absolute, out Uri uri) ? uri.Host : url;
+            string summary = $"[HomeNet perf] {host} {htmlLength / 1024:N0} KB | fetch {fetchTime.TotalMilliseconds:N0} ms" +
+                             $" | html {page.HtmlParseTime.TotalMilliseconds:N0} ms" +
+                             $" | css {page.StylesheetCount} files, wait {page.StylesheetWaitTime.TotalMilliseconds:N0} ms, parse {page.CssParseTime.TotalMilliseconds:N0} ms" +
+                             $" | build {page.RenderTime.TotalMilliseconds:N0} ms";
+
+            if (ActiveTab != tab)
+            {
+                Debug.WriteLine($"{summary} | total {elapsedBeforeLayout.TotalMilliseconds:N0} ms (background tab)");
+                return;
+            }
+
+            var layoutTimer = Stopwatch.StartNew();
+            // Loaded priority runs after the dispatcher has done layout and rendering for the new content
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                TimeSpan layout = layoutTimer.Elapsed;
+                Debug.WriteLine($"{summary} | layout {layout.TotalMilliseconds:N0} ms | total {(elapsedBeforeLayout + layout).TotalMilliseconds:N0} ms");
+            }), DispatcherPriority.Loaded);
         }
 
         // Decides which sidebar node a successfully loaded page belongs to.
