@@ -1,0 +1,34 @@
+﻿<!--
+    HomeNet chrome palette: light for HDR displays (soft greys, no pure white, lower contrast, since HDR makes white very bright).
+    ChromeLight, ChromeLightHdr and ChromeDark hold the same keys. MainWindow picks one from the Windows app mode
+    (Settings > Personalization > Colors) and whether HDR is on for the window's display, and swaps live when either changes. Styles in BrowserChrome.xaml use them as DynamicResource.
+-->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Color x:Key="Chrome.AccentColor">#4A78C9</Color>
+    <SolidColorBrush x:Key="Chrome.WindowBorderBrush" Color="#C3C7CD"/>
+    <SolidColorBrush x:Key="Chrome.StripBrush" Color="#DDE0E4"/>
+    <SolidColorBrush x:Key="Chrome.TabHoverBrush" Color="#E6E8EB"/>
+    <SolidColorBrush x:Key="Chrome.TabSelectedBrush" Color="#F2F3F5"/>
+    <SolidColorBrush x:Key="Chrome.TabSeparatorBrush" Color="#C2C6CC"/>
+    <SolidColorBrush x:Key="Chrome.ToolbarBrush" Color="#F2F3F5"/>
+    <SolidColorBrush x:Key="Chrome.DividerBrush" Color="#D9DCE0"/>
+    <SolidColorBrush x:Key="Chrome.TextBrush" Color="#2D3136"/>
+    <SolidColorBrush x:Key="Chrome.TextMutedBrush" Color="#666A70"/>
+    <SolidColorBrush x:Key="Chrome.AccentBrush" Color="#4A78C9"/>
+    <SolidColorBrush x:Key="Chrome.IconHoverBrush" Color="#E3E5E8"/>
+    <SolidColorBrush x:Key="Chrome.IconPressedBrush" Color="#D6D9DD"/>
+    <SolidColorBrush x:Key="Chrome.StripButtonHoverBrush" Color="#CFD3D8"/>
+    <SolidColorBrush x:Key="Chrome.CloseHoverBrush" Color="#D64550"/>
+    <SolidColorBrush x:Key="Chrome.CloseHoverTextBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="Chrome.OmniboxBrush" Color="#E6E8EB"/>
+    <SolidColorBrush x:Key="Chrome.OmniboxHoverBrush" Color="#DFE2E5"/>
+    <SolidColorBrush x:Key="Chrome.OmniboxFocusBrush" Color="#F8F8F9"/>
+    <SolidColorBrush x:Key="Chrome.SidebarBrush" Color="#ECEEF0"/>
+    <SolidColorBrush x:Key="Chrome.SidebarHeaderBrush" Color="#E4E7EA"/>
+    <SolidColorBrush x:Key="Chrome.SidebarTextBrush" Color="#2D3136"/>
+    <SolidColorBrush x:Key="Chrome.SidebarGlyphBrush" Color="#7A7E84"/>
+    <SolidColorBrush x:Key="Chrome.SidebarRowHoverBrush" Color="#DFE4EA"/>
+    <SolidColorBrush x:Key="Chrome.SidebarRowSelectedBrush" Color="#CCD9EE"/>
+    <SolidColorBrush x:Key="Chrome.ContentBrush" Color="#F2F3F5"/>
+</ResourceDictionary>

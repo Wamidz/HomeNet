@@ -2,12 +2,39 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:HomeNet.Views"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
         Title="HomeNet" Height="680" Width="1050"
         WindowStyle="None"
         AllowsTransparency="False"
         WindowStartupLocation="CenterScreen"
+        BorderThickness="0"
+        BorderBrush="{DynamicResource Chrome.StripBrush}"
+        SourceInitialized="Window_SourceInitialized"
         PreviewKeyDown="Window_PreviewKeyDown">
-    <Grid Background="White">
+    <!-- Removes the system frame that WindowStyle="None" + resizing still draws (the thick accent band along the top).
+         Resizing stays on a 6px invisible edge; the 1px glass edge keeps the Windows rim and drop shadow. -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0"
+                      ResizeBorderThickness="6"
+                      GlassFrameThickness="0,0,0,1"
+                      CornerRadius="0"
+                      UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <!-- Colours and styles for the browser chrome (tabs, toolbar, omnibox, buttons) -->
+                <!-- Palette: light by default (and in the designer). At runtime ChromeTheme swaps in ChromeLightHdr.xaml when HDR is on, or ChromeDark.xaml when Windows apps use dark mode -->
+                <ResourceDictionary Source="/HomeNet;component/Views/Themes/ChromeLight.xaml"/>
+                <ResourceDictionary Source="/HomeNet;component/Views/Themes/BrowserChrome.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Grid Background="{DynamicResource Chrome.ToolbarBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <!-- Row 0: Tabs & Window Controls -->
@@ -18,73 +45,129 @@
         <!-- ================================================= -->
         <!-- ROW 0: Tabs & Window Controls                     -->
         <!-- ================================================= -->
-        <DockPanel Grid.Row="0" Background="#9E9E9E" LastChildFill="True" MouseLeftButtonDown="TopBar_MouseLeftButtonDown">
+        <DockPanel Grid.Row="0" Background="{DynamicResource Chrome.StripBrush}" LastChildFill="True" MouseLeftButtonDown="TopBar_MouseLeftButtonDown">
 
             <!-- Window Minimize, Maximize, Close Buttons on the Far Right -->
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="5,0">
-                <Button Content=" 🗕 " Click="MinimizeWindow_Click" Width="30" Height="25" Cursor="Hand"/>
-                <Button Content=" 🗖 " Click="MaximizeWindow_Click" Width="30" Height="25" Cursor="Hand"/>
-                <Button Content=" ✕ " Click="CloseWindow_Click" Width="30" Height="25" Cursor="Hand"/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="8,0,0,0">
+                <Button Content="&#xE921;" Click="MinimizeWindow_Click" ToolTip="Minimize" Style="{StaticResource Chrome.WindowButton}"/>
+                <Button Click="MaximizeWindow_Click">
+                    <Button.Style>
+                        <Style TargetType="Button" BasedOn="{StaticResource Chrome.WindowButton}">
+                            <Setter Property="Content" Value="&#xE922;"/>
+                            <Setter Property="ToolTip" Value="Maximize"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized">
+                                    <Setter Property="Content" Value="&#xE923;"/>
+                                    <Setter Property="ToolTip" Value="Restore Down"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Button.Style>
+                </Button>
+                <Button Content="&#xE8BB;" Click="CloseWindow_Click" ToolTip="Close" Style="{StaticResource Chrome.WindowCloseButton}"/>
             </StackPanel>
 
-            <!-- Tab Headers Strip with Embedded Tab-Style (+) Button -->
+            <!-- Tab Headers Strip with the (+) button right after the last tab -->
             <TabControl x:Name="browserTabControl" 
                         SelectionChanged="browserTabControl_SelectionChanged" 
                         BorderThickness="0" 
                         Background="Transparent">
                 <TabControl.Template>
                     <ControlTemplate TargetType="TabControl">
-                        <Grid>
-                            <StackPanel Orientation="Horizontal">
-                                <!-- The actual tabs container -->
-                                <TabPanel IsItemsHost="True" Background="Transparent"/>
+                        <!-- Tabs get the full width, minus ReservedWidth for the (+) button; they shrink evenly as more open -->
+                        <DockPanel LastChildFill="False" Margin="6,0,0,0">
+                            <local:TabStripPanel DockPanel.Dock="Left" IsItemsHost="True"
+                                                 MaxTabWidth="220" MinTabWidth="56" ReservedWidth="40"/>
 
-                                <!-- The (+) button styled like a tab sitting right next to them -->
-                                <Button x:Name="newTabButton" Content="+" Click="newTabButton_Click" 
-                                        Width="32" Margin="4,4,0,0" 
-                                        Foreground="#333333" BorderThickness="0" Cursor="Hand"
-                                        ToolTip="Open New Tab">
-                                    <Button.Template>
-                                        <ControlTemplate TargetType="Button">
-                                            <Border Name="ButtonBorder" Background="#D8D8D8" CornerRadius="6,6,0,0" Padding="8,4">
-                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </Border>
-                                            <ControlTemplate.Triggers>
-                                                <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="ButtonBorder" Property="Background" Value="#C8C8C8"/>
-                                                </Trigger>
-                                            </ControlTemplate.Triggers>
-                                        </ControlTemplate>
-                                    </Button.Template>
-                                </Button>
-                            </StackPanel>
-                        </Grid>
+                            <Button x:Name="newTabButton" DockPanel.Dock="Left"
+                                    Content="&#xE710;" Click="newTabButton_Click"
+                                    Margin="4,7,0,0" VerticalAlignment="Center"
+                                    Style="{StaticResource Chrome.NewTabButton}"
+                                    ToolTip="New tab (Ctrl+T)"/>
+                        </DockPanel>
                     </ControlTemplate>
                 </TabControl.Template>
 
                 <TabControl.Resources>
                     <Style TargetType="TabItem">
                         <Setter Property="Header" Value="{Binding Title}" />
+                        <Setter Property="Foreground" Value="{DynamicResource Chrome.TextMutedBrush}"/>
+                        <Setter Property="FontSize" Value="12.5"/>
+                        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                        <!-- Long titles end in "…" instead of widening the tab -->
+                        <Setter Property="HeaderTemplate">
+                            <Setter.Value>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                </DataTemplate>
+                            </Setter.Value>
+                        </Setter>
                         <Setter Property="Template">
                             <Setter.Value>
                                 <ControlTemplate TargetType="TabItem">
-                                    <Border Name="Border" Background="{TemplateBinding Background}" Padding="10,6" Margin="4,4,0,0" CornerRadius="6,6,0,0" MouseDown="Border_MouseDown">
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                            <ContentPresenter ContentSource="Header" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                            <Button Content="✕" Width="16" Height="16" FontSize="10" Padding="0" 
-                                                    Background="Transparent" BorderThickness="0" Cursor="Hand"
-                                                    Click="TabCloseButton_Click" ToolTip="Close Tab"/>
-                                        </StackPanel>
+                                    <Border Name="Border" Background="Transparent" Height="34" Margin="0,6,0,0" MouseDown="Border_MouseDown">
+                                        <Grid>
+                                            <!-- Hover highlight (fades in) and the selected tab surface that joins the toolbar -->
+                                            <Border x:Name="HoverLayer" Margin="2,2,2,4" CornerRadius="7"
+                                                    Background="{DynamicResource Chrome.TabHoverBrush}" Opacity="0"/>
+                                            <Border x:Name="SelectedLayer" CornerRadius="9,9,0,0"
+                                                    Background="{DynamicResource Chrome.TabSelectedBrush}" Opacity="0"/>
+                                            <Rectangle x:Name="Separator" Width="1" Margin="0,9,0,11" HorizontalAlignment="Right"
+                                                       Fill="{DynamicResource Chrome.TabSeparatorBrush}"/>
+
+                                            <DockPanel Margin="12,0,7,2" VerticalAlignment="Center">
+                                                <Button DockPanel.Dock="Right" Margin="4,0,0,0"
+                                                        Style="{StaticResource Chrome.TabCloseButton}"
+                                                        Click="TabCloseButton_Click" ToolTip="Close tab (Ctrl+W)"/>
+                                                <TextBlock x:Name="SiteIcon" DockPanel.Dock="Left" Text="&#xE774;"
+                                                           FontFamily="{StaticResource Chrome.IconFont}" FontSize="12"
+                                                           Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                                <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                        </Grid>
                                     </Border>
                                     <ControlTemplate.Triggers>
                                         <Trigger Property="IsSelected" Value="True">
-                                            <Setter TargetName="Border" Property="Background" Value="White"/>
-                                            <Setter Property="Foreground" Value="Black"/>
+                                            <Setter Property="Panel.ZIndex" Value="1"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource Chrome.TextBrush}"/>
+                                            <Setter TargetName="Separator" Property="Visibility" Value="Hidden"/>
+                                            <Trigger.EnterActions>
+                                                <BeginStoryboard>
+                                                    <Storyboard>
+                                                        <DoubleAnimation Storyboard.TargetName="SelectedLayer" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                                                    </Storyboard>
+                                                </BeginStoryboard>
+                                            </Trigger.EnterActions>
+                                            <Trigger.ExitActions>
+                                                <BeginStoryboard>
+                                                    <Storyboard>
+                                                        <DoubleAnimation Storyboard.TargetName="SelectedLayer" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.12"/>
+                                                    </Storyboard>
+                                                </BeginStoryboard>
+                                            </Trigger.ExitActions>
                                         </Trigger>
-                                        <Trigger Property="IsSelected" Value="False">
-                                            <Setter TargetName="Border" Property="Background" Value="Gray"/>
-                                            <Setter Property="Foreground" Value="Black"/>
-                                        </Trigger>
+                                        <MultiTrigger>
+                                            <MultiTrigger.Conditions>
+                                                <Condition Property="IsMouseOver" Value="True"/>
+                                                <Condition Property="IsSelected" Value="False"/>
+                                            </MultiTrigger.Conditions>
+                                            <Setter TargetName="Separator" Property="Visibility" Value="Hidden"/>
+                                            <Setter Property="Foreground" Value="{DynamicResource Chrome.TextBrush}"/>
+                                            <MultiTrigger.EnterActions>
+                                                <BeginStoryboard>
+                                                    <Storyboard>
+                                                        <DoubleAnimation Storyboard.TargetName="HoverLayer" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+                                                    </Storyboard>
+                                                </BeginStoryboard>
+                                            </MultiTrigger.EnterActions>
+                                            <MultiTrigger.ExitActions>
+                                                <BeginStoryboard>
+                                                    <Storyboard>
+                                                        <DoubleAnimation Storyboard.TargetName="HoverLayer" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.2"/>
+                                                    </Storyboard>
+                                                </BeginStoryboard>
+                                            </MultiTrigger.ExitActions>
+                                        </MultiTrigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
@@ -100,42 +183,45 @@
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <!-- Sidebar starts closed; the splitter column is Auto so it takes no space while the splitter is collapsed -->
-                <ColumnDefinition Width="0" x:Name="SidebarColumn"/>
+                <!-- d:Width shows the sidebar in the VS designer only; at runtime it still starts closed -->
+                <ColumnDefinition Width="0" d:Width="220" x:Name="SidebarColumn"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
             <!-- Left Sidebar: Dynamic Session & Registry TreeView, or the 2D site map -->
-            <DockPanel Grid.Column="0" Background="#F3F3F3">
-                <Border Background="#E5E5E5" Padding="8,4" DockPanel.Dock="Top" BorderBrush="#D0D0D0" BorderThickness="0,0,0,1">
+            <DockPanel Grid.Column="0" Background="{DynamicResource Chrome.SidebarBrush}" ClipToBounds="True">
+                <Border Background="{DynamicResource Chrome.SidebarHeaderBrush}" Padding="10,6,6,6" DockPanel.Dock="Top"
+                        BorderBrush="{DynamicResource Chrome.DividerBrush}" BorderThickness="0,0,0,1">
                     <DockPanel>
                         <Button x:Name="siteMapToggleButton"
                                 DockPanel.Dock="Right"
                                 Content="🗺"
-                                Width="24" Height="22" Padding="0"
-                                Background="Transparent" BorderThickness="0" Cursor="Hand"
+                                Width="26" Height="26" FontSize="13"
+                                FontFamily="Segoe UI Emoji"
+                                Style="{StaticResource Chrome.IconButton}"
                                 ToolTip="Show 2D map"
                                 Click="ToggleSiteMap_Click"/>
-                        <TextBlock Text="Explorer &amp; Session" FontWeight="SemiBold" Foreground="#333333" FontSize="12" VerticalAlignment="Center"/>
+                        <TextBlock Text="Explorer &amp; Session" FontWeight="SemiBold" Foreground="{DynamicResource Chrome.TextBrush}" FontSize="12" VerticalAlignment="Center"/>
                     </DockPanel>
                 </Border>
                 <Grid>
                     <TreeView x:Name="sidebarTreeView" 
                               BorderThickness="0" 
                               Background="Transparent"
-                              Padding="2"
+                              Padding="4"
                               SelectedItemChanged="SidebarTreeView_SelectedItemChanged">
                         <TreeView.Resources>
                             <!-- Compact tree: small expander glyph, 10px indent per level, tight rows -->
                             <Style TargetType="TreeViewItem">
                                 <Setter Property="Padding" Value="3,1"/>
                                 <Setter Property="FontSize" Value="12"/>
-                                <Setter Property="Foreground" Value="#222222"/>
+                                <Setter Property="Foreground" Value="{DynamicResource Chrome.SidebarTextBrush}"/>
                                 <Setter Property="Template">
                                     <Setter.Value>
                                         <ControlTemplate TargetType="TreeViewItem">
                                             <StackPanel>
-                                                <Border x:Name="Bd" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="3">
+                                                <Border x:Name="Bd" Background="Transparent" Padding="{TemplateBinding Padding}" CornerRadius="4">
                                                     <DockPanel>
                                                         <ToggleButton x:Name="Expander" DockPanel.Dock="Left"
                                                                       Width="12" Height="14" Margin="0,0,2,0"
@@ -144,7 +230,7 @@
                                                             <ToggleButton.Template>
                                                                 <ControlTemplate TargetType="ToggleButton">
                                                                     <Border Background="Transparent">
-                                                                        <TextBlock x:Name="Glyph" Text="▸" FontSize="10" Foreground="#777777"
+                                                                        <TextBlock x:Name="Glyph" Text="▸" FontSize="10" Foreground="{DynamicResource Chrome.SidebarGlyphBrush}"
                                                                                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                                     </Border>
                                                                     <ControlTemplate.Triggers>
@@ -168,10 +254,10 @@
                                                     <Setter TargetName="Expander" Property="Visibility" Value="Hidden"/>
                                                 </Trigger>
                                                 <Trigger SourceName="Bd" Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="Bd" Property="Background" Value="#E8EEF5"/>
+                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Chrome.SidebarRowHoverBrush}"/>
                                                 </Trigger>
                                                 <Trigger Property="IsSelected" Value="True">
-                                                    <Setter TargetName="Bd" Property="Background" Value="#CCE4F7"/>
+                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Chrome.SidebarRowSelectedBrush}"/>
                                                 </Trigger>
                                             </ControlTemplate.Triggers>
                                         </ControlTemplate>
@@ -186,84 +272,98 @@
                 </Grid>
             </DockPanel>
 
-            <!-- Splitter -->
-            <GridSplitter x:Name="sidebarSplitter" Grid.Column="1" Width="4" HorizontalAlignment="Stretch" Background="#E0E0E0" Visibility="Collapsed"/>
+            <!-- Splitter: a 1px line with a 5px grab area -->
+            <GridSplitter x:Name="sidebarSplitter" Grid.Column="1" Width="5" HorizontalAlignment="Stretch"
+                          Background="Transparent" Cursor="SizeWE"
+                          Visibility="Collapsed" d:Visibility="Visible">
+                <GridSplitter.Template>
+                    <ControlTemplate TargetType="GridSplitter">
+                        <Grid Background="Transparent">
+                            <Rectangle Width="1" HorizontalAlignment="Left" Fill="{DynamicResource Chrome.DividerBrush}"/>
+                        </Grid>
+                    </ControlTemplate>
+                </GridSplitter.Template>
+            </GridSplitter>
 
             <!-- Right Side: Browser Toolbar + Web Content -->
             <Grid Grid.Column="2">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="40"/>
+                    <RowDefinition Height="46"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Navigation Bar -->
-                <Grid Grid.Row="0" Background="Gray">
+                <!-- Navigation Bar: [sidebar] [back] [forward] ( omnibox ............ [go/stop] ) -->
+                <Grid Grid.Row="0" Background="{DynamicResource Chrome.ToolbarBrush}">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <Button x:Name="backButton" 
-                            Grid.Column="0" 
-                            Content="&lt;" 
-                            Height="25" 
-                            Width="30" 
-                            Margin="10,0,5,0" 
-                            VerticalAlignment="Center" 
-                            IsEnabled="False"
-                            Click="backButton_Click" />
-
                     <Button x:Name="toggleSidebarButton" 
-                            Grid.Column="1" 
-                            Content="📁" 
-                            Height="25" 
-                            Width="30" 
-                            Margin="0,0,5,0" 
+                            Grid.Column="0" 
+                            Content="&#xE700;" 
+                            Margin="8,0,6,0" 
                             VerticalAlignment="Center" 
+                            Style="{StaticResource Chrome.IconButton}"
                             ToolTip="Toggle Sidebar Explorer"
                             Click="ToggleSidebar_Click" />
 
+                    <Button x:Name="backButton" 
+                            Grid.Column="1" 
+                            Content="&#xE72B;" 
+                            Margin="0,0,2,0" 
+                            VerticalAlignment="Center" 
+                            IsEnabled="False"
+                            Style="{StaticResource Chrome.IconButton}"
+                            ToolTip="Back (Alt+Left)"
+                            Click="backButton_Click" />
+
                     <Button x:Name="forwardButton" 
                             Grid.Column="2" 
-                            Content="&gt;" 
-                            Height="25" 
-                            Width="30" 
+                            Content="&#xE72A;" 
                             Margin="0,0,10,0" 
                             VerticalAlignment="Center" 
                             IsEnabled="False"
+                            Style="{StaticResource Chrome.IconButton}"
+                            ToolTip="Forward (Alt+Right)"
                             Click="forwardButton_Click" />
 
-                    <TextBox x:Name="searchBar" 
-                             Grid.Column="3" 
-                             Height="25" 
-                             Margin="0,0,10,0" 
-                             VerticalAlignment="Center" 
-                             KeyDown="searchBar_KeyDown" />
+                    <!-- Omnibox pill -->
+                    <Border Grid.Column="3" Margin="0,0,12,0" VerticalAlignment="Center" Style="{StaticResource Chrome.OmniboxBorder}">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Left" Text="&#xE721;" FontFamily="{StaticResource Chrome.IconFont}" FontSize="12"
+                                       Foreground="{DynamicResource Chrome.TextMutedBrush}" VerticalAlignment="Center" Margin="2,0,10,0"/>
 
+                            <!-- Code-behind switches Content between "Search" and "Stop"; the style shows an arrow or an X -->
+                            <Button x:Name="searchButton" 
+                                    DockPanel.Dock="Right"
+                                    Content="Search" 
+                                    VerticalAlignment="Center" 
+                                    Style="{StaticResource Chrome.GoStopButton}"
+                                    Click="searchButton_Click" />
+
+                            <TextBox x:Name="searchBar" 
+                                     VerticalAlignment="Center" 
+                                     Margin="0,0,6,0"
+                                     Style="{StaticResource Chrome.OmniboxTextBox}"
+                                     KeyDown="searchBar_KeyDown" />
+                        </DockPanel>
+                    </Border>
+
+                    <!-- Thin animated loading line along the bottom edge of the toolbar -->
                     <ProgressBar x:Name="loadingProgressBar"
-                                 Grid.Column="4"
-                                 Width="80" Height="15"
-                                 Margin="0,0,10,0"
+                                 Grid.Column="0" Grid.ColumnSpan="4"
+                                 VerticalAlignment="Bottom"
                                  IsIndeterminate="True"
                                  Visibility="Collapsed"
-                                 VerticalAlignment="Center" />
-
-                    <Button x:Name="searchButton" 
-                            Grid.Column="5" 
-                            Content="Search" 
-                            Height="25" 
-                            Width="60" 
-                            Margin="0,0,10,0" 
-                            VerticalAlignment="Center" 
-                            Click="searchButton_Click" />
+                                 d:Visibility="Visible"
+                                 Style="{StaticResource Chrome.LoadingBar}" />
                 </Grid>
 
                 <!-- Web Page Content Area -->
-                <Border Grid.Row="1" Background="White" BorderBrush="#CCCCCC" BorderThickness="0,1,0,0">
+                <Border Grid.Row="1" Background="{DynamicResource Chrome.ContentBrush}" BorderBrush="{DynamicResource Chrome.DividerBrush}" BorderThickness="0,1,0,0">
                     <ContentPresenter Content="{Binding SelectedItem.Content, ElementName=browserTabControl}" />
                 </Border>
             </Grid>
