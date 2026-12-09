@@ -263,8 +263,19 @@ namespace HomeNet.Parsing
                     RowLayout run = CollectSideBySideRun(children, ref index);
                     if (run != null)
                     {
-                        RenderRow(run, target, ctx);
-                        continue;
+                        // A lone float with content after it: the content wraps around it (infobox, thumbnail, sidebar)
+                        if (run.Items.Count == 1 && HasContentAfter(children, index) && TryCreateFloater(run.Items[0], ctx, out Floater floater))
+                        {
+                            var host = new Paragraph(floater) { Margin = new Thickness(0), FontSize = 0.5, LineHeight = 0.5 };
+                            target.Add(host);
+                            continue;
+                        }
+
+                        if (run.Items.Count >= 2 || run.Items.Any(item => IsFloatEnd(GetStyles(item))))
+                        {
+                            RenderRow(run, target, ctx);
+                            continue;
+                        }
                     }
 
                     RenderBlockElement(child, target, ctx);
@@ -308,7 +319,8 @@ namespace HomeNet.Parsing
                 last = i;
             }
 
-            if (items.Count < 2 && !anyEnd) return null;
+            if (items.Count == 0) return null;
+            if (items.Count == 1 && !anyEnd && GetFloat(GetStyles(items[0])) == null) return null;
 
             index = last;
             DomNode parent = children[index].Parent;
@@ -1778,6 +1790,78 @@ namespace HomeNet.Parsing
 
         #endregion
 
+        #region Floats with text wrap
+
+        // float: left/right, or the legacy align=left/right on images and tables
+        private string GetFloatSide(DomNode node)
+        {
+            if (!node.IsElement) return null;
+            string side = GetFloat(GetStyles(node));
+            if (side != null) return side;
+
+            if (node.Is("img", "table"))
+            {
+                string align = node.GetAttribute("align").Trim().ToLowerInvariant();
+                if (align == "left" || align == "right") return align;
+            }
+            return null;
+        }
+
+        private bool HasContentAfter(List<DomNode> children, int index)
+        {
+            for (int i = index + 1; i < children.Count; i++)
+            {
+                DomNode child = children[i];
+                if (child.IsText ? !IsCollapsibleWhitespace(child.Text) : child.IsElement && !ShouldSkip(child)) return true;
+            }
+            return false;
+        }
+
+        // Builds a WPF Floater (text flows around it) holding the element, sized like a CSS float (shrink to fit).
+        // Returns false when the float would take (nearly) the whole width anyway, or can't be placed here.
+        private bool TryCreateFloater(DomNode node, RenderContext ctx, out Floater floater)
+        {
+            floater = null;
+            if (ctx.NoFloaters) return false;
+
+            string side = GetFloatSide(node);
+            if (side == null) return false;
+
+            RowItem measured = MeasureRowItem(node, ctx, ctx.AvailableWidth, flex: false);
+            double width = measured.Basis;
+            if (width < 16)
+            {
+                // Size unknown until it loads (an image without width): a third of the line is a fair guess
+                width = Math.Min(300, ctx.AvailableWidth / 3);
+            }
+            if (width > ctx.AvailableWidth * 0.8) return false;
+
+            bool right = side == "right" || side == "inline-end";
+            floater = new Floater
+            {
+                Width = width,
+                HorizontalAlignment = right ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                Padding = new Thickness(0),
+                Margin = new Thickness(0),
+                FontSize = ctx.FontSize,
+                LineHeight = double.NaN
+            };
+
+            RenderContext inner = ctx.Derive();
+            inner.NoFloaters = true;
+            inner.AvailableWidth = width;
+            RenderRowItem(node, floater.Blocks, inner);
+
+            if (floater.Blocks.Count == 0)
+            {
+                floater = null;
+                return false;
+            }
+            return true;
+        }
+
+        #endregion
+
         #region Block widths (width, max-width, margin: auto)
 
         private static bool IsAuto(string value) => value != null && value.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase);
@@ -2549,6 +2633,20 @@ namespace HomeNet.Parsing
 
             string tag = node.TagName;
             RenderContext childCtx = ctx.Derive();
+
+            // A floated image or box inside text: the text wraps around it
+            if (!ctx.NoFloaters && ctx.LinkHref == null && GetFloatSide(node) != null && TryCreateFloater(node, ctx, out Floater inlineFloater))
+            {
+                try
+                {
+                    target.Add(inlineFloater);
+                    return;
+                }
+                catch (InvalidOperationException)
+                {
+                    // WPF refused the floater here; render the element in the text instead
+                }
+            }
 
             switch (tag)
             {
