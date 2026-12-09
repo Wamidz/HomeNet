@@ -769,6 +769,25 @@ namespace HomeNet.Views
                         }
                         e.Handled = true;
                         break;
+
+                    // Page zoom: Ctrl + '+'/'=' or numpad +, Ctrl + '-' or numpad -, Ctrl + 0 resets
+                    case Key.OemPlus:
+                    case Key.Add:
+                        StepZoom(+1);
+                        e.Handled = true;
+                        break;
+
+                    case Key.OemMinus:
+                    case Key.Subtract:
+                        StepZoom(-1);
+                        e.Handled = true;
+                        break;
+
+                    case Key.D0:
+                    case Key.NumPad0:
+                        SetZoom(ActiveViewer, DefaultZoom);
+                        e.Handled = true;
+                        break;
                 }
             }
             else if (isAlt)
@@ -1131,6 +1150,18 @@ namespace HomeNet.Views
         private void documentViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
             var viewer = ActiveViewer;
+
+            // Ctrl + wheel zooms the page instead of scrolling it
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                if (viewer != null && e.Delta != 0)
+                {
+                    StepZoom(e.Delta > 0 ? +1 : -1);
+                }
+                e.Handled = true;
+                return;
+            }
+
             if (viewer != null)
             {
                 if (_cachedScrollViewer == null)
@@ -1150,6 +1181,47 @@ namespace HomeNet.Views
                     e.Handled = true;
                 }
             }
+        }
+
+        // Browser-style zoom levels (percent). Zoom lives on each tab's own FlowDocumentScrollViewer,
+        // so it is per-tab and survives hibernation (only viewer.Document is nulled).
+        private const double DefaultZoom = 100;
+        private static readonly double[] ZoomLevels = { 25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500 };
+
+        private void StepZoom(int direction)
+        {
+            var viewer = ActiveViewer;
+            if (viewer == null) return;
+
+            double current = viewer.Zoom;
+            double target = current;
+
+            if (direction > 0)
+            {
+                foreach (var level in ZoomLevels)
+                {
+                    if (level > current + 0.5) { target = level; break; }
+                }
+            }
+            else
+            {
+                for (int i = ZoomLevels.Length - 1; i >= 0; i--)
+                {
+                    if (ZoomLevels[i] < current - 0.5) { target = ZoomLevels[i]; break; }
+                }
+            }
+
+            SetZoom(viewer, target);
+        }
+
+        private void SetZoom(FlowDocumentScrollViewer viewer, double zoom)
+        {
+            if (viewer == null) return;
+
+            // The viewer's defaults (20-200%) are narrower than our steps, so widen them before setting Zoom
+            viewer.MinZoom = ZoomLevels[0];
+            viewer.MaxZoom = ZoomLevels[ZoomLevels.Length - 1];
+            viewer.Zoom = zoom;
         }
 
         private void InvalidateScrollViewerCache()
