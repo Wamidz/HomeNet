@@ -170,6 +170,10 @@ namespace HomeNet.Parsing
             Dictionary<string, string> htmlStyles = html != null ? GetStyles(html) : EmptyStyles;
             Brush pageBackground = ParseBackground(bodyStyles) ?? ParseBackground(htmlStyles) ?? ParseCssColor(body.GetAttribute("bgcolor"));
             if (pageBackground != null) flowDoc.Background = pageBackground;
+            if (!ApplyBackgroundImage(bodyStyles, brush => flowDoc.Background = brush))
+            {
+                ApplyBackgroundImage(htmlStyles, brush => flowDoc.Background = brush);
+            }
 
             Brush pageForeground = ParseCssColor(GetStyle(bodyStyles, "color")) ?? ParseCssColor(GetStyle(htmlStyles, "color")) ?? ParseCssColor(body.GetAttribute("text"));
             if (pageForeground != null) flowDoc.Foreground = pageForeground;
@@ -1786,6 +1790,181 @@ namespace HomeNet.Parsing
             }
 
             return total;
+        }
+
+        #endregion
+
+        #region Background images and gradients
+
+        private static readonly Regex CssUrlRegex = new Regex(@"url\(\s*(['""]?)(?<url>[^'"")]+)\1\s*\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // background-image: url(...). Only tiled backgrounds and cover/contain pictures are drawn: a no-repeat image
+        // positioned with background-position is usually an icon or a sprite sheet, which WPF can't crop or place.
+        // The image loads in the background and replaces the colour when it arrives. Returns true if a load started.
+        private bool ApplyBackgroundImage(Dictionary<string, string> styles, Action<Brush> apply)
+        {
+            if (styles == null || styles.Count == 0) return false;
+
+            string image = GetStyle(styles, "background-image");
+            string shorthand = GetStyle(styles, "background");
+            string source = image ?? shorthand;
+            if (source == null || source.IndexOf("url(", StringComparison.OrdinalIgnoreCase) < 0) return false;
+
+            Match match = CssUrlRegex.Match(source);
+            if (!match.Success) return false;
+
+            string all = ((shorthand ?? string.Empty) + " " + (GetStyle(styles, "background-repeat") ?? string.Empty) + " " +
+                          (GetStyle(styles, "background-size") ?? string.Empty)).ToLowerInvariant();
+            string repeat = GetStyle(styles, "background-repeat")?.Trim().ToLowerInvariant();
+            if (repeat == null)
+            {
+                if (all.Contains("no-repeat")) repeat = "no-repeat";
+                else if (all.Contains("repeat-x")) repeat = "repeat-x";
+                else if (all.Contains("repeat-y")) repeat = "repeat-y";
+                else repeat = "repeat";
+            }
+
+            string fit = all.Contains("cover") ? "cover" : all.Contains("contain") ? "contain" : null;
+            if (fit == null && repeat.StartsWith("no-repeat")) return false;
+
+            string url = ResolveUrl(match.Groups["url"].Value);
+            if (url == null) return false;
+
+            LoadBackgroundImage(url, fit, repeat, apply);
+            return true;
+        }
+
+        private async void LoadBackgroundImage(string url, string fit, string repeat, Action<Brush> apply)
+        {
+            try
+            {
+                BitmapSource bitmap = await GetBitmapAsync(url);
+                if (bitmap == null || _cancellationToken.IsCancellationRequested) return;
+
+                var brush = new ImageBrush(bitmap);
+                if (fit != null)
+                {
+                    brush.Stretch = fit == "cover" ? Stretch.UniformToFill : Stretch.Uniform;
+                    brush.AlignmentX = AlignmentX.Center;
+                    brush.AlignmentY = AlignmentY.Center;
+                }
+                else
+                {
+                    // Tiles at the image's pixel size (CSS px), from the top-left corner
+                    brush.Stretch = Stretch.Fill;
+                    brush.AlignmentX = AlignmentX.Left;
+                    brush.AlignmentY = AlignmentY.Top;
+                    brush.ViewportUnits = BrushMappingMode.Absolute;
+                    brush.Viewport = new Rect(0, 0, Math.Max(1, bitmap.PixelWidth), Math.Max(1, bitmap.PixelHeight));
+                    brush.TileMode = TileMode.Tile; // WPF tiles both ways; repeat-x / repeat-y also tile both
+                }
+
+                brush.Freeze();
+                apply(brush);
+            }
+            catch (Exception)
+            {
+                // A background that fails to load just leaves the colour
+            }
+        }
+
+        // linear-gradient(<angle> | to <side>, <color> [<pos>], ...) and radial-gradient(...) as WPF gradient brushes
+        private static Brush ParseGradient(string value)
+        {
+            string lower = value.ToLowerInvariant();
+            int start = lower.IndexOf("gradient(", StringComparison.Ordinal);
+            if (start < 0) return null;
+
+            bool radial = lower.Substring(0, start).EndsWith("radial-");
+            int open = start + "gradient".Length;
+            int close = FindClosingParen(lower, open);
+            if (close < 0) return null;
+
+            List<string> args = CssParser.SplitTopLevel(lower.Substring(open + 1, close - open - 1), ',');
+            if (args.Count == 0) return null;
+
+            // Optional first argument: direction (linear) or shape/position (radial)
+            double angle = 180; // CSS default: to bottom
+            int first = 0;
+            string head = args[0].Trim();
+            if (radial)
+            {
+                if (TryParseColor(CssParser.SplitWhitespaceTopLevel(head).FirstOrDefault() ?? string.Empty) == null) first = 1;
+            }
+            else if (head.StartsWith("to "))
+            {
+                bool top = head.Contains("top"), bottom = head.Contains("bottom"), left = head.Contains("left"), right = head.Contains("right");
+                double x = right ? 1 : left ? -1 : 0;
+                double y = bottom ? 1 : top ? -1 : 0;
+                angle = Math.Atan2(x, -y) * 180 / Math.PI;
+                first = 1;
+            }
+            else if (head.EndsWith("deg") || head.EndsWith("turn") || head.EndsWith("rad"))
+            {
+                double? number = ParseNumber(head.TrimEnd('d', 'e', 'g', 't', 'u', 'r', 'n', 'a'));
+                if (number.HasValue)
+                {
+                    angle = head.EndsWith("deg") ? number.Value : head.EndsWith("turn") ? number.Value * 360 : number.Value * 180 / Math.PI;
+                }
+                first = 1;
+            }
+
+            var colors = new List<Color>();
+            var offsets = new List<double?>();
+            for (int i = first; i < args.Count; i++)
+            {
+                List<string> parts = CssParser.SplitWhitespaceTopLevel(args[i].Trim());
+                if (parts.Count == 0) continue;
+                Color? color = TryParseColor(parts[0]);
+                if (!color.HasValue) continue;
+
+                colors.Add(color.Value);
+                offsets.Add(parts.Count > 1 && TryParsePercent(parts[1], out double percent) ? percent / 100.0 : parts.Count > 1 && parts[1] == "0" ? 0 : (double?)null);
+            }
+
+            if (colors.Count == 0) return null;
+            if (colors.Count == 1) return Freeze(new SolidColorBrush(colors[0]));
+
+            // Stops without a position are spread evenly between their neighbours
+            if (!offsets[0].HasValue) offsets[0] = 0;
+            if (!offsets[offsets.Count - 1].HasValue) offsets[offsets.Count - 1] = 1;
+            for (int i = 1; i < offsets.Count - 1; i++)
+            {
+                if (offsets[i].HasValue) continue;
+                int next = i + 1;
+                while (!offsets[next].HasValue) next++;
+                double from = offsets[i - 1].Value, to = offsets[next].Value;
+                offsets[i] = from + (to - from) / (next - i + 1);
+            }
+
+            var stops = new GradientStopCollection();
+            for (int i = 0; i < colors.Count; i++) stops.Add(new GradientStop(colors[i], Math.Max(0, Math.Min(1, offsets[i].Value))));
+
+            GradientBrush brush;
+            if (radial)
+            {
+                brush = new RadialGradientBrush(stops);
+            }
+            else
+            {
+                // CSS: 0deg points up, 90deg right
+                double radians = angle * Math.PI / 180;
+                double dx = Math.Sin(radians) / 2, dy = -Math.Cos(radians) / 2;
+                brush = new LinearGradientBrush(stops, new Point(0.5 - dx, 0.5 - dy), new Point(0.5 + dx, 0.5 + dy));
+            }
+
+            return Freeze(brush);
+        }
+
+        private static int FindClosingParen(string text, int open)
+        {
+            int depth = 0;
+            for (int i = open; i < text.Length; i++)
+            {
+                if (text[i] == '(') depth++;
+                else if (text[i] == ')' && --depth == 0) return i;
+            }
+            return -1;
         }
 
         #endregion
@@ -3606,7 +3785,7 @@ namespace HomeNet.Parsing
         }
 
         // Applies the CSS properties HomeNet understands so far. Returns true if anything was set.
-        private static bool ApplyTextStyles(TextElement element, Dictionary<string, string> styles, RenderContext ctx)
+        private bool ApplyTextStyles(TextElement element, Dictionary<string, string> styles, RenderContext ctx)
         {
             if (styles == null || styles.Count == 0) return false;
             bool applied = false;
@@ -3624,6 +3803,7 @@ namespace HomeNet.Parsing
                 element.Background = background;
                 applied = true;
             }
+            if (ApplyBackgroundImage(styles, brush => element.Background = brush)) applied = true;
 
             string weight = GetStyle(styles, "font-weight");
             if (weight != null)
@@ -3726,6 +3906,14 @@ namespace HomeNet.Parsing
 
         private static Brush ParseBackground(Dictionary<string, string> styles)
         {
+            // A gradient is painted over the background colour, so it wins
+            string image = GetStyle(styles, "background-image") ?? GetStyle(styles, "background");
+            if (image != null && image.IndexOf("gradient(", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Brush gradient = ParseGradient(image);
+                if (gradient != null) return gradient;
+            }
+
             Brush brush = ParseCssColor(GetStyle(styles, "background-color"));
             if (brush != null) return brush;
 

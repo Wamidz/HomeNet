@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Documents;
@@ -77,6 +78,7 @@ namespace HomeNet.Parsing
         {
             var sources = new List<object>(); // string (inline CSS) or Task<string> (download)
             var sourceMedia = new List<string>(); // the media="" of each source, checked again at every layout
+            var sourceUrls = new List<Uri>();     // where each external sheet came from (null for <style>)
             int externalCount = 0;
             Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri baseUri);
 
@@ -89,6 +91,7 @@ namespace HomeNet.Parsing
                     if (!CssParser.CouldMatchScreen(node.GetAttribute("media"))) continue;
                     sources.Add(node.GetTextContent());
                     sourceMedia.Add(node.GetAttribute("media"));
+                    sourceUrls.Add(null);
                 }
                 else if (node.TagName == "link" && externalCount < MaxExternalStylesheets && baseUri != null)
                 {
@@ -105,6 +108,7 @@ namespace HomeNet.Parsing
                     {
                         sources.Add(DownloadStylesheetAsync(cssUri, cancellationToken));
                         sourceMedia.Add(node.GetAttribute("media"));
+                        sourceUrls.Add(cssUri);
                         externalCount++;
                     }
                 }
@@ -140,6 +144,7 @@ namespace HomeNet.Parsing
                 try
                 {
                     List<CssRule> sheetRules = _cssParser.ParseCssString(cssText);
+                    if (sourceUrls[sourceIndex] != null) MakeUrlsAbsolute(sheetRules, sourceUrls[sourceIndex]);
                     string sheetMedia = sourceMedia[sourceIndex]?.Trim();
                     if (!string.IsNullOrEmpty(sheetMedia) && !sheetMedia.Equals("all", StringComparison.OrdinalIgnoreCase))
                     {
@@ -160,6 +165,29 @@ namespace HomeNet.Parsing
 
             page.CssParseTime = cssWatch.Elapsed;
             return rules;
+        }
+
+        private static readonly Regex CssUrlRegex = new Regex(@"url\(\s*(['""]?)(?<url>[^'"")]+)\1\s*\)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // url() in a stylesheet is relative to the stylesheet's own address, not the page's: resolve it now,
+        // while that address is known (background images in /css/site.css pointing at ../img/bg.png)
+        private static void MakeUrlsAbsolute(List<CssRule> rules, Uri sheetUri)
+        {
+            foreach (CssRule rule in rules)
+            {
+                foreach (string name in rule.Properties.Keys.ToList())
+                {
+                    string value = rule.Properties[name];
+                    if (value == null || value.IndexOf("url(", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                    rule.Properties[name] = CssUrlRegex.Replace(value, match =>
+                    {
+                        string url = match.Groups["url"].Value.Trim();
+                        if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || url.StartsWith("#")) return match.Value;
+                        return Uri.TryCreate(sheetUri, url, out Uri absolute) ? "url(\"" + absolute.AbsoluteUri + "\")" : match.Value;
+                    });
+                }
+            }
         }
 
         private static async Task<string> DownloadStylesheetAsync(Uri uri, CancellationToken cancellationToken)
