@@ -16,6 +16,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace HomeNet.Parsing
 {
@@ -102,6 +103,11 @@ namespace HomeNet.Parsing
         private readonly Dictionary<DomNode, Dictionary<string, string>> _styleCache = new Dictionary<DomNode, Dictionary<string, string>>();
         private readonly Dictionary<DomNode, bool> _blockDescendantCache = new Dictionary<DomNode, bool>();
         private Dictionary<string, Task<BitmapSource>> _imageCache = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
+
+        // Table / row cells that must be moved down inside their row (vertical-align, valign, align-items), per row
+        private readonly List<KeyValuePair<TableCell, double>[]> _verticalAlignRows = new List<KeyValuePair<TableCell, double>[]>();
+        private const int MaxVerticalAlignCells = 4000;
+        private int _verticalAlignCellCount;
 
         // Optional: images shared between layouts of the same page (see ParsedPage.ImageCache)
         public Dictionary<string, Task<BitmapSource>> ImageCache
@@ -210,6 +216,16 @@ namespace HomeNet.Parsing
             }
 
             flowDoc.Blocks.Add(rootSection);
+
+            // WPF table cells are always top-aligned. Once the viewer has laid the page out, cells that CSS centres or
+            // bottom-aligns get extra top padding, measured from where their text actually ended up.
+            if (_verticalAlignRows.Count > 0)
+            {
+                List<KeyValuePair<TableCell, double>[]> rows = _verticalAlignRows.ToList();
+                _verticalAlignRows.Clear();
+                flowDoc.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => ApplyVerticalAlignment(rows)));
+            }
+
             ReleaseRenderState();
         }
 
@@ -782,8 +798,14 @@ namespace HomeNet.Parsing
                 Brush rowBg = ParseCssColor(placedRow.Node.GetAttribute("bgcolor"));
                 if (rowBg != null) row.Background = rowBg;
                 RenderContext rowCtx = ctx.Derive();
-                ApplyTextStyles(row, GetStyles(placedRow.Node), rowCtx);
+                Dictionary<string, string> rowStyles = GetStyles(placedRow.Node);
+                ApplyTextStyles(row, rowStyles, rowCtx);
                 TextAlignment? rowAlign = ParseTextAlign(placedRow.Node.GetAttribute("align"));
+
+                // HTML tables centre cell content vertically unless valign / vertical-align says otherwise
+                double rowVerticalAlign = ParseVerticalAlign(GetStyle(rowStyles, "vertical-align"))
+                                          ?? ParseVerticalAlign(placedRow.Node.GetAttribute("valign")) ?? 0.5;
+                var rowAlignments = new List<KeyValuePair<TableCell, double>>();
 
                 foreach (PlacedCell placed in placedRow.Cells)
                 {
@@ -830,10 +852,19 @@ namespace HomeNet.Parsing
                     for (int c = placed.Column; c < Math.Min(columnCount, placed.Column + placed.ColumnSpan); c++) cellWidth += widths[c];
                     cellCtx.AvailableWidth = Math.Max(16, cellWidth - Horizontal(cell.Padding) - Horizontal(cell.BorderThickness));
 
+                    cellCtx.NoFloaters = true;
                     RenderBlockChildren(cellNode, cell.Blocks, cellCtx);
                     row.Cells.Add(cell);
+
+                    if (placed.RowSpan == 1 && cell.Blocks.Count > 0)
+                    {
+                        double verticalAlign = ParseVerticalAlign(GetStyle(cellStyles, "vertical-align"))
+                                               ?? ParseVerticalAlign(cellNode.GetAttribute("valign")) ?? rowVerticalAlign;
+                        rowAlignments.Add(new KeyValuePair<TableCell, double>(cell, verticalAlign));
+                    }
                 }
 
+                QueueVerticalAlignment(rowAlignments);
                 group.Rows.Add(row);
             }
 
@@ -875,6 +906,7 @@ namespace HomeNet.Parsing
             public double ColumnGap;
             public double RowGap;
             public string TemplateColumns; // grid-template-columns
+            public string AlignItems;      // align-items of a flex or grid container
             public List<DomNode> Items = new List<DomNode>();
         }
 
@@ -964,6 +996,7 @@ namespace HomeNet.Parsing
                 layout.Reverse = direction.EndsWith("-reverse");
                 layout.Wrap = wrap == "wrap" || wrap == "wrap-reverse";
                 layout.Justify = GetStyle(styles, "justify-content")?.Trim().ToLowerInvariant();
+                layout.AlignItems = GetStyle(styles, "align-items")?.Trim().ToLowerInvariant();
             }
             else if (display == "grid" || display == "inline-grid")
             {
@@ -979,6 +1012,7 @@ namespace HomeNet.Parsing
                 if (string.IsNullOrWhiteSpace(template) || template.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)) return null;
                 layout.Kind = RowKind.Grid;
                 layout.TemplateColumns = template.Trim();
+                layout.AlignItems = GetStyle(styles, "align-items")?.Trim().ToLowerInvariant();
             }
             else if (node.Is("ul", "ol", "menu", "dir"))
             {
@@ -1370,6 +1404,7 @@ namespace HomeNet.Parsing
             AddColumns(table, columns.Select(c => (c.Width, c.Star)));
 
             var row = new TableRow();
+            var alignments = new List<KeyValuePair<TableCell, double>>();
             foreach (RowColumn column in columns)
             {
                 var cell = new TableCell();
@@ -1378,9 +1413,11 @@ namespace HomeNet.Parsing
                     RenderContext cellCtx = ctx.Derive();
                     cellCtx.AvailableWidth = Math.Max(16, column.Width);
                     RenderRowItem(column.Item.Node, cell.Blocks, cellCtx);
+                    if (cell.Blocks.Count > 0) alignments.Add(new KeyValuePair<TableCell, double>(cell, GetItemVerticalAlign(column.Item.Node, layout)));
                 }
                 row.Cells.Add(cell);
             }
+            QueueVerticalAlignment(alignments);
 
             var group = new TableRowGroup();
             group.Rows.Add(row);
@@ -1409,6 +1446,7 @@ namespace HomeNet.Parsing
         {
             RenderContext itemCtx = ctx.Derive();
             itemCtx.RowItem = sizedByRow;
+            if (sizedByRow) itemCtx.NoFloaters = true; // row items live in table cells, where WPF allows no floaters
 
             if (node.IsElement && IsBlockLevel(node))
             {
@@ -1521,6 +1559,7 @@ namespace HomeNet.Parsing
             for (int r = 0; r < rows.Count; r++)
             {
                 var tableRow = new TableRow();
+                var alignments = new List<KeyValuePair<TableCell, double>>();
                 double bottom = r < rows.Count - 1 ? layout.RowGap : 0;
                 int position = 0;
 
@@ -1541,11 +1580,13 @@ namespace HomeNet.Parsing
                     cellCtx.AvailableWidth = Math.Max(16, cellWidth);
                     RenderRowItem(placed.Node, cell.Blocks, cellCtx);
                     tableRow.Cells.Add(cell);
+                    if (cell.Blocks.Count > 0) alignments.Add(new KeyValuePair<TableCell, double>(cell, GetItemVerticalAlign(placed.Node, layout)));
 
                     position += placed.Span;
                     if (position < n) tableRow.Cells.Add(new TableCell());
                 }
 
+                QueueVerticalAlignment(alignments);
                 group.Rows.Add(tableRow);
             }
 
@@ -1795,6 +1836,99 @@ namespace HomeNet.Parsing
 
             block.Margin = margin;
             return true;
+        }
+
+        // Fraction of the spare row height that goes above a cell's content: 0 top, 0.5 middle, 1 bottom
+        private static double? ParseVerticalAlign(string value)
+        {
+            switch (value?.Trim().ToLowerInvariant())
+            {
+                case "top":
+                case "text-top":
+                case "baseline":
+                case "sub":
+                case "super":
+                case "start":
+                case "flex-start":
+                case "self-start":
+                case "stretch":
+                case "normal":
+                    return 0;
+                case "middle":
+                case "center":
+                    return 0.5;
+                case "bottom":
+                case "text-bottom":
+                case "end":
+                case "flex-end":
+                case "self-end":
+                    return 1;
+                default:
+                    return null;
+            }
+        }
+
+        // align-self, then the container's align-items (flex/grid); vertical-align for floats and inline-blocks
+        private double GetItemVerticalAlign(DomNode item, RowLayout layout)
+        {
+            Dictionary<string, string> styles = item.IsElement ? GetStyles(item) : EmptyStyles;
+            if (layout.Kind == RowKind.Floats) return ParseVerticalAlign(GetStyle(styles, "vertical-align")) ?? 0;
+
+            string self = GetStyle(styles, "align-self")?.Trim().ToLowerInvariant();
+            if (self != null && self != "auto") return ParseVerticalAlign(self) ?? 0;
+            return ParseVerticalAlign(layout.AlignItems) ?? 0;
+        }
+
+        private void QueueVerticalAlignment(List<KeyValuePair<TableCell, double>> cells)
+        {
+            if (cells.Count < 2 || !cells.Any(c => c.Value > 0)) return;
+            if (_verticalAlignCellCount + cells.Count > MaxVerticalAlignCells) return;
+
+            _verticalAlignCellCount += cells.Count;
+            _verticalAlignRows.Add(cells.ToArray());
+        }
+
+        // Runs after layout: measures each cell's content from its first to its last line, then pads the shorter
+        // cells of the row from the top. All rows are measured before any padding changes the layout.
+        private static void ApplyVerticalAlignment(List<KeyValuePair<TableCell, double>[]> rows)
+        {
+            var changes = new List<KeyValuePair<TableCell, double>>();
+
+            foreach (KeyValuePair<TableCell, double>[] row in rows)
+            {
+                var heights = new double[row.Length];
+                double tallest = 0;
+
+                for (int i = 0; i < row.Length; i++)
+                {
+                    heights[i] = -1;
+                    try
+                    {
+                        Rect top = row[i].Key.ContentStart.GetCharacterRect(LogicalDirection.Forward);
+                        Rect bottom = row[i].Key.ContentEnd.GetCharacterRect(LogicalDirection.Backward);
+                        if (top.IsEmpty || bottom.IsEmpty) continue;
+                        heights[i] = Math.Max(0, bottom.Bottom - top.Top);
+                        tallest = Math.Max(tallest, heights[i]);
+                    }
+                    catch (Exception)
+                    {
+                        // Not laid out (tab in the background, or the page was replaced): stays top-aligned
+                    }
+                }
+
+                for (int i = 0; i < row.Length; i++)
+                {
+                    if (heights[i] < 0 || row[i].Value <= 0) continue;
+                    double extra = (tallest - heights[i]) * row[i].Value;
+                    if (extra >= 1) changes.Add(new KeyValuePair<TableCell, double>(row[i].Key, extra));
+                }
+            }
+
+            foreach (KeyValuePair<TableCell, double> change in changes)
+            {
+                Thickness padding = change.Key.Padding;
+                change.Key.Padding = new Thickness(padding.Left, padding.Top + change.Value, padding.Right, padding.Bottom);
+            }
         }
 
         #endregion
@@ -3943,6 +4077,7 @@ namespace HomeNet.Parsing
             public bool RowItem;          // the element being rendered is a flex/grid/float item (its width is already applied)
             public bool CenterBlocks;     // inside <center> or align=center: narrower blocks and tables are centred
             public DomNode BlockifiedNode; // inline element rendered as a row item: its box is on the paragraph already
+            public bool NoFloaters;       // inside a table cell or a floater: floats can't become WPF Floaters here
 
             public RenderContext Derive()
             {
