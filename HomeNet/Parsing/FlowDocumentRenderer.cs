@@ -640,14 +640,23 @@ namespace HomeNet.Parsing
 
             // 4. A table that fills its container uses proportional (star) widths so it follows window resizes;
             //    columns that can't wrap (or have a fixed width) keep their exact size. Otherwise the table shrinks to fit its content.
+            //    WPF reads star values as percentages of the space left after absolute columns and clips their sum at 100
+            //    (TableParaClient), so a raw "30*" would mean 30% of the table: scale the star columns to sum to 100.
             bool stretch = fillWidth || squeezed || percentWidths.Any(p => p.HasValue);
+            var rigidColumns = new bool[columnCount];
+            double starTotal = 0;
             for (int c = 0; c < columnCount; c++)
             {
-                bool rigid = fixedWidths[c].HasValue || maxWidths[c] - minWidths[c] < 1;
+                rigidColumns[c] = !stretch || fixedWidths[c].HasValue || maxWidths[c] - minWidths[c] < 1;
+                if (!rigidColumns[c]) starTotal += Math.Max(1, widths[c]);
+            }
+
+            for (int c = 0; c < columnCount; c++)
+            {
                 double w = Math.Max(1, widths[c]);
                 table.Columns.Add(new TableColumn
                 {
-                    Width = stretch && !rigid ? new GridLength(w, GridUnitType.Star) : new GridLength(w)
+                    Width = rigidColumns[c] ? new GridLength(w) : new GridLength(w * 100.0 / starTotal, GridUnitType.Star)
                 });
             }
 
