@@ -48,7 +48,7 @@ namespace HomeNet.Parsing
             if (string.IsNullOrWhiteSpace(cssText)) return rules;
 
             string css = StripComments(cssText);
-            ParseRuleList(css, 0, css.Length, rules, 0);
+            ParseRuleList(css, 0, css.Length, rules, 0, null);
             return rules;
         }
 
@@ -67,7 +67,8 @@ namespace HomeNet.Parsing
 
         #region Stylesheet structure
 
-        private void ParseRuleList(string css, int start, int end, List<CssRule> rules, int depth)
+        // media: the @media conditions this block is nested in (null at the top level)
+        private void ParseRuleList(string css, int start, int end, List<CssRule> rules, int depth, List<string> media)
         {
             int pos = start;
 
@@ -104,9 +105,11 @@ namespace HomeNet.Parsing
                     int close = FindMatchingBrace(css, stop, end);
                     string prelude = css.Substring(nameEnd, stop - nameEnd).Trim();
 
+                    // @media blocks that could match on some screen are kept and tagged; the renderer checks them
+                    // against the viewer size every time it lays the page out. Print-only blocks are dropped here.
                     bool include = atName switch
                     {
-                        "media" => EvaluateMediaQuery(prelude, ViewportWidth, ViewportHeight),
+                        "media" => CouldMatchScreen(prelude),
                         "supports" => true,   // assume supported; unknown properties are ignored by the renderer anyway
                         "layer" => true,
                         "document" or "-moz-document" => true,
@@ -115,7 +118,12 @@ namespace HomeNet.Parsing
 
                     if (include && depth < MaxNesting)
                     {
-                        ParseRuleList(css, stop + 1, close, rules, depth + 1);
+                        List<string> innerMedia = media;
+                        if (atName == "media" && !string.IsNullOrWhiteSpace(prelude))
+                        {
+                            innerMedia = new List<string>(media ?? new List<string>()) { prelude };
+                        }
+                        ParseRuleList(css, stop + 1, close, rules, depth + 1, innerMedia);
                     }
 
                     pos = close + 1;
@@ -135,7 +143,12 @@ namespace HomeNet.Parsing
                 int ruleClose = FindMatchingBrace(css, brace, end);
                 string selectorText = css.Substring(pos, brace - pos).Trim();
                 string body = css.Substring(brace + 1, Math.Max(0, ruleClose - brace - 1));
+                int firstNew = rules.Count;
                 AddStyleRules(selectorText, body, rules);
+                if (media != null)
+                {
+                    for (int i = firstNew; i < rules.Count; i++) rules[i].MediaQueries = media;
+                }
 
                 pos = ruleClose + 1;
             }
@@ -315,6 +328,18 @@ namespace HomeNet.Parsing
         #region Media queries
 
         // Evaluates a media query list for a screen of the given size in light mode
+        // True if the query matches at least one common screen size (phone up to 4K), i.e. it isn't print-only or impossible
+        public static bool CouldMatchScreen(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return true;
+            (double W, double H)[] sizes = { (320, 640), (480, 800), (768, 1024), (1024, 768), (1280, 800), (1920, 1080), (2560, 1440), (3840, 2160) };
+            foreach (var size in sizes)
+            {
+                if (EvaluateMediaQuery(query, size.W, size.H)) return true;
+            }
+            return false;
+        }
+
         public static bool EvaluateMediaQuery(string query, double viewportWidth = DefaultViewportWidth, double viewportHeight = DefaultViewportHeight)
         {
             if (string.IsNullOrWhiteSpace(query)) return true;

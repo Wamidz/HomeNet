@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Documents;
+using System.Windows.Media.Imaging;
 
 namespace HomeNet.Parsing
 {
@@ -43,7 +44,12 @@ namespace HomeNet.Parsing
         public void Render(ParsedPage page, FlowDocument flowDoc, Action<string, Dictionary<string, string>, string> onNavigate, CancellationToken cancellationToken = default)
         {
             var stopwatch = Stopwatch.StartNew();
-            var renderer = new FlowDocumentRenderer(page.Rules, onNavigate, page.BaseUrl, cancellationToken, page.ViewportWidth);
+            // @media rules are matched against the current viewer size here, so a re-render after a resize is responsive
+            List<CssRule> activeRules = page.Rules.Where(rule => rule.MatchesMedia(page.ViewportWidth, page.ViewportHeight)).ToList();
+            var renderer = new FlowDocumentRenderer(activeRules, onNavigate, page.BaseUrl, cancellationToken, page.ViewportWidth)
+            {
+                ImageCache = page.ImageCache
+            };
             renderer.Render(page.Document, flowDoc);
             page.RenderTime = stopwatch.Elapsed;
         }
@@ -70,6 +76,7 @@ namespace HomeNet.Parsing
         private async Task<List<CssRule>> CollectStyleRulesAsync(DomNode document, string baseUrl, ParsedPage page, CancellationToken cancellationToken)
         {
             var sources = new List<object>(); // string (inline CSS) or Task<string> (download)
+            var sourceMedia = new List<string>(); // the media="" of each source, checked again at every layout
             int externalCount = 0;
             Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri baseUri);
 
@@ -79,14 +86,15 @@ namespace HomeNet.Parsing
 
                 if (node.TagName == "style")
                 {
-                    if (!CssParser.EvaluateMediaQuery(node.GetAttribute("media"), page.ViewportWidth, page.ViewportHeight)) continue;
+                    if (!CssParser.CouldMatchScreen(node.GetAttribute("media"))) continue;
                     sources.Add(node.GetTextContent());
+                    sourceMedia.Add(node.GetAttribute("media"));
                 }
                 else if (node.TagName == "link" && externalCount < MaxExternalStylesheets && baseUri != null)
                 {
                     string[] rel = node.GetAttribute("rel").ToLowerInvariant().Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                     if (!rel.Contains("stylesheet") || rel.Contains("alternate")) continue;
-                    if (!CssParser.EvaluateMediaQuery(node.GetAttribute("media"), page.ViewportWidth, page.ViewportHeight)) continue;
+                    if (!CssParser.CouldMatchScreen(node.GetAttribute("media"))) continue;
 
                     string href = node.GetAttribute("href").Trim();
                     if (href.Length == 0) continue;
@@ -96,6 +104,7 @@ namespace HomeNet.Parsing
                         (cssUri.Scheme == Uri.UriSchemeHttp || cssUri.Scheme == Uri.UriSchemeHttps))
                     {
                         sources.Add(DownloadStylesheetAsync(cssUri, cancellationToken));
+                        sourceMedia.Add(node.GetAttribute("media"));
                         externalCount++;
                     }
                 }
@@ -117,8 +126,9 @@ namespace HomeNet.Parsing
 
             var cssWatch = Stopwatch.StartNew();
             var rules = new List<CssRule>();
-            foreach (object source in sources)
+            for (int sourceIndex = 0; sourceIndex < sources.Count; sourceIndex++)
             {
+                object source = sources[sourceIndex];
                 string cssText = source as string;
                 if (source is Task<string> task)
                 {
@@ -129,7 +139,18 @@ namespace HomeNet.Parsing
 
                 try
                 {
-                    rules.AddRange(_cssParser.ParseCssString(cssText));
+                    List<CssRule> sheetRules = _cssParser.ParseCssString(cssText);
+                    string sheetMedia = sourceMedia[sourceIndex]?.Trim();
+                    if (!string.IsNullOrEmpty(sheetMedia) && !sheetMedia.Equals("all", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (CssRule rule in sheetRules)
+                        {
+                            var media = new List<string> { sheetMedia };
+                            if (rule.MediaQueries != null) media.AddRange(rule.MediaQueries);
+                            rule.MediaQueries = media;
+                        }
+                    }
+                    rules.AddRange(sheetRules);
                 }
                 catch (Exception ex)
                 {
@@ -171,6 +192,9 @@ namespace HomeNet.Parsing
         public List<CssRule> Rules { get; set; } = new List<CssRule>();
         public double ViewportWidth { get; set; }
         public double ViewportHeight { get; set; }
+
+        // Decoded images of this page, shared by every layout of it, so a re-layout after a resize doesn't download them again
+        public Dictionary<string, Task<BitmapSource>> ImageCache { get; } = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
 
         public int StylesheetCount { get; set; }
         public TimeSpan HtmlParseTime { get; set; }

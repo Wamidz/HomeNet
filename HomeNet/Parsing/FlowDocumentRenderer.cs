@@ -101,7 +101,13 @@ namespace HomeNet.Parsing
         private readonly int _imageDecodeWidth;
         private readonly Dictionary<DomNode, Dictionary<string, string>> _styleCache = new Dictionary<DomNode, Dictionary<string, string>>();
         private readonly Dictionary<DomNode, bool> _blockDescendantCache = new Dictionary<DomNode, bool>();
-        private readonly Dictionary<string, Task<BitmapSource>> _imageCache = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
+        private Dictionary<string, Task<BitmapSource>> _imageCache = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
+
+        // Optional: images shared between layouts of the same page (see ParsedPage.ImageCache)
+        public Dictionary<string, Task<BitmapSource>> ImageCache
+        {
+            set { if (value != null) _imageCache = value; }
+        }
         private int _formCounter;
         private readonly double _viewportWidth;
         private readonly double _pixelsPerDip;
@@ -213,7 +219,7 @@ namespace HomeNet.Parsing
         {
             _styleCache.Clear();
             _blockDescendantCache.Clear();
-            _imageCache.Clear(); // started loads keep their own reference to their task
+            _imageCache = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal); // drop our reference; a shared page cache lives on in ParsedPage
             _css = null;
         }
 

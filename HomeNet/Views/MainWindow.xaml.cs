@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
@@ -43,12 +44,29 @@ namespace HomeNet.Views
         // so switching tabs mid-load can no longer leave the search bar disabled.
         private readonly HashSet<BrowserTabState> _loadingTabs = new HashSet<BrowserTabState>();
 
+        // The parsed page each tab shows, kept so it can be laid out again (like a browser reflows) when the
+        // viewer gets wider or narrower, or the zoom changes. Weak keys: a closed tab's entry disappears with it.
+        private sealed class RenderedPage
+        {
+            public HomeNetParser Parser;
+            public ParsedPage Page;
+            public Action<string, Dictionary<string, string>, string> OnNavigate;
+            public CancellationToken Token;
+        }
+
+        private readonly ConditionalWeakTable<BrowserTabState, RenderedPage> _renderedPages = new ConditionalWeakTable<BrowserTabState, RenderedPage>();
+        private DispatcherTimer _relayoutTimer;
+
         public MainWindow()
         {
             InitializeComponent();
             InitializeSidebarTree();
             siteMapView.NodeClicked += ActivateSidebarNode;
             Loaded += MainWindow_Loaded;
+            browserTabControl.SizeChanged += (sender, e) =>
+            {
+                if (e.WidthChanged) ScheduleRelayout();
+            };
         }
 
         private BrowserTabState ActiveTab
@@ -677,6 +695,7 @@ namespace HomeNet.Views
 
         private void LoadHomeMenuIntoTab(BrowserTabState tabState)
         {
+            _renderedPages.Remove(tabState);
             tabState.Document.Blocks.Clear();
             tabState.Document.Background = Brushes.White;
             tabState.Document.Foreground = Brushes.Black;
@@ -842,6 +861,9 @@ namespace HomeNet.Views
 
             UpdateLoadingUi();
 
+            // A tab laid out while it was in the background, or before a resize, catches up with the viewer size
+            ScheduleRelayout();
+
             if (ActiveTab != null)
             {
                 searchBar.Text = ActiveTab.CurrentUrl ?? string.Empty;
@@ -918,7 +940,8 @@ namespace HomeNet.Views
             return host.Contains('.') && !host.EndsWith(".") && !host.StartsWith(".");
         }
 
-        // Size of the page area, so pages lay out for the real window (@media rules, table widths, image sizes)
+        // Size of the page area in CSS pixels, so pages lay out for the real window (@media rules, table widths, image sizes).
+        // Zooming in makes CSS pixels bigger, so the page sees a narrower viewport, like in other browsers.
         private Size GetViewportSize(BrowserTabState tab)
         {
             FlowDocumentScrollViewer viewer = browserTabControl.Items.OfType<TabItem>().FirstOrDefault(item => item.Tag == tab)?.Content as FlowDocumentScrollViewer;
@@ -926,9 +949,58 @@ namespace HomeNet.Views
 
             if (viewer != null && viewer.ActualWidth > 0)
             {
-                return new Size(viewer.ActualWidth, viewer.ActualHeight);
+                double zoom = viewer.Zoom > 0 ? viewer.Zoom / 100.0 : 1.0;
+                return new Size(viewer.ActualWidth / zoom, viewer.ActualHeight / zoom);
             }
             return new Size(ActualWidth, ActualHeight);
+        }
+
+        // Resizing fires many events; lay the page out once the size has settled
+        private void ScheduleRelayout()
+        {
+            if (_relayoutTimer == null)
+            {
+                _relayoutTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
+                _relayoutTimer.Tick += (sender, e) =>
+                {
+                    _relayoutTimer.Stop();
+                    RelayoutActiveTab();
+                };
+            }
+
+            _relayoutTimer.Stop();
+            _relayoutTimer.Start();
+        }
+
+        // Lays the active tab's page out again for the current viewer width (tables, rows, centering, @media),
+        // without downloading anything, and keeps the reader at the same place in the page.
+        private void RelayoutActiveTab()
+        {
+            BrowserTabState tab = ActiveTab;
+            FlowDocumentScrollViewer viewer = ActiveViewer;
+            if (tab == null || viewer == null || viewer.ActualWidth <= 0 || _loadingTabs.Contains(tab)) return;
+            if (!_renderedPages.TryGetValue(tab, out RenderedPage rendered) || rendered.Token.IsCancellationRequested) return;
+
+            Size viewport = GetViewportSize(tab);
+            if (Math.Abs(viewport.Width - rendered.Page.ViewportWidth) < 2) return;
+
+            ScrollViewer scroller = GetVisualChild<ScrollViewer>(viewer);
+            double position = scroller != null && scroller.ExtentHeight > 0 ? scroller.VerticalOffset / scroller.ExtentHeight : 0;
+
+            rendered.Page.ViewportWidth = viewport.Width;
+            rendered.Page.ViewportHeight = viewport.Height;
+            rendered.Parser.Render(rendered.Page, tab.Document, rendered.OnNavigate, rendered.Token);
+            InvalidateScrollViewerCache();
+
+            if (position > 0)
+            {
+                // The new layout has its own height; restore the same relative position once it is measured
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                {
+                    ScrollViewer newScroller = GetVisualChild<ScrollViewer>(viewer);
+                    newScroller?.ScrollToVerticalOffset(position * newScroller.ExtentHeight);
+                }));
+            }
         }
 
         private async void backButton_Click(object sender, RoutedEventArgs e)
@@ -1019,14 +1091,17 @@ namespace HomeNet.Views
                 TreeViewItem pageNode = ResolvePageNode(tab, finalUrl, pageTitle, method, isHistoryNavigation, parentNode, targetNode);
                 SetCurrentNode(tab, pageNode);
 
-                parser.Render(parsedPage, tab.Document, async (clickedUrl, formData, httpMethod) =>
+                Action<string, Dictionary<string, string>, string> onNavigate = async (clickedUrl, formData, httpMethod) =>
                 {
                     string targetUrl = ResolveLinkUrl(clickedUrl, finalUrl);
                     if (targetUrl == null) return;
 
                     // pageNode is captured per rendered page, so the click nests under the page it was clicked on
                     await LoadPageAsync(targetUrl, formData, httpMethod, false, tab, pageNode);
-                }, cancellationToken);
+                };
+
+                parser.Render(parsedPage, tab.Document, onNavigate, cancellationToken);
+                _renderedPages.AddOrUpdate(tab, new RenderedPage { Parser = parser, Page = parsedPage, OnNavigate = onNavigate, Token = cancellationToken });
 
                 LogPageTimings(finalUrl, htmlBody.Length, fetchTime, parsedPage, timer.Elapsed, tab);
 
@@ -1060,6 +1135,7 @@ namespace HomeNet.Views
                 // A load that was already replaced by a newer one must not overwrite that page with its error
                 if (!cancellationToken.IsCancellationRequested)
                 {
+                    _renderedPages.Remove(tab);
                     tab.Document.Blocks.Clear();
                     tab.Document.Blocks.Add(new Paragraph(new Run($"Network Error: {ex.Message}")));
                 }
@@ -1222,6 +1298,9 @@ namespace HomeNet.Views
             viewer.MinZoom = ZoomLevels[0];
             viewer.MaxZoom = ZoomLevels[ZoomLevels.Length - 1];
             viewer.Zoom = zoom;
+
+            // Zoom changes the size of a CSS pixel, so the page reflows for its new viewport width
+            ScheduleRelayout();
         }
 
         private void InvalidateScrollViewerCache()

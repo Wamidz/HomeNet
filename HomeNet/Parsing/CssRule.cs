@@ -17,6 +17,20 @@ namespace HomeNet.Parsing
 
         public int Specificity => ParsedSelector?.Specificity ?? 0;
 
+        // @media conditions around this rule (and the media="" of its <style>/<link>); all must match. Null = always.
+        // Kept instead of evaluated at parse time, so the page can be laid out again when the window is resized.
+        public List<string> MediaQueries { get; set; }
+
+        public bool MatchesMedia(double viewportWidth, double viewportHeight)
+        {
+            if (MediaQueries == null) return true;
+            foreach (string query in MediaQueries)
+            {
+                if (!CssParser.EvaluateMediaQuery(query, viewportWidth, viewportHeight)) return false;
+            }
+            return true;
+        }
+
         public void SetProperty(string name, string value, bool important)
         {
             // Inside one rule, a normal declaration can't override an earlier !important one
