@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<RootNamespace>HomeScript.Runtime</RootNamespace>
+		<Description>HomeScript JavaScript engine: tree-walking interpreter, values and built-ins.</Description>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\HomeScript.Core\HomeScript.Core.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="HomeScript.Tests" />
+	</ItemGroup>
+
+</Project>

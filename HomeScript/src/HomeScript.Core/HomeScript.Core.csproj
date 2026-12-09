@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<RootNamespace>HomeScript</RootNamespace>
+		<Description>HomeScript JavaScript engine: lexer, parser, AST and diagnostics.</Description>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="HomeScript.Tests" />
+	</ItemGroup>
+
+</Project>

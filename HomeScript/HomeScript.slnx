@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/HomeScript.Core/HomeScript.Core.csproj" />
+    <Project Path="src/HomeScript.Runtime/HomeScript.Runtime.csproj" />
+    <Project Path="src/HomeScript.Cli/HomeScript.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/HomeScript.Tests/HomeScript.Tests.csproj" />
+  </Folder>
+</Solution>

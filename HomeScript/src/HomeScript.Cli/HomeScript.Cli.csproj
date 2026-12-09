@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<RootNamespace>HomeScript.Cli</RootNamespace>
+		<AssemblyName>homescript</AssemblyName>
+		<Description>Command-line front end for the HomeScript engine.</Description>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\HomeScript.Core\HomeScript.Core.csproj" />
+		<ProjectReference Include="..\HomeScript.Runtime\HomeScript.Runtime.csproj" />
+	</ItemGroup>
+
+</Project>
