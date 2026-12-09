@@ -1,0 +1,2823 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace HomeNet.Parsing
+{
+    // One HttpClient for every sub-resource (images, stylesheets). Creating a client per request exhausts sockets.
+    internal static class SharedHttp
+    {
+        public static readonly HttpClient Client = Create();
+
+        public static string GetUserAgent()
+        {
+            string version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(2) ?? "0.1";
+            return $"HomeNet/{version}";
+        }
+
+        private static HttpClient Create()
+        {
+            var handler = new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All };
+            var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(GetUserAgent());
+            return client;
+        }
+    }
+
+    // Walks a DomNode tree and builds WPF FlowDocument content from it.
+    // Block-level elements become Paragraph / Section / List / Table, inline elements become Run / Span / Bold /
+    // Italic / Hyperlink / LineBreak, and images and form controls are hosted in InlineUIContainers.
+    public class FlowDocumentRenderer
+    {
+        private const double BaseFontSize = 16;
+        private const int MaxRenderDepth = 150;
+        // Only used when the caller doesn't pass the real viewer size
+        private const double FallbackViewportWidth = 1000;
+        // CSS user-agent default: monospace text renders at 13px when the base size is 16px
+        private const double MonospaceScale = 13.0 / 16.0;
+
+        private static readonly SemaphoreSlim ImageDownloadGate = new SemaphoreSlim(6);
+        private static readonly FontFamily MonospaceFont = new FontFamily("Consolas, Courier New");
+        private static readonly Brush BorderGray = Freeze(new SolidColorBrush(Color.FromRgb(200, 200, 200)));
+        private static readonly Dictionary<string, string> EmptyStyles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, Brush> ColorCache = new Dictionary<string, Brush>(StringComparer.Ordinal);
+        private static readonly Regex CssLengthRegex = new Regex(@"^(-?\d*\.?\d+)\s*(px|pt|em|rem|%)?$", RegexOptions.Compiled);
+        private static readonly Regex ColorTokenRegex = new Regex(@"(?:rgba?|hsla?)\([^)]*\)|#[0-9a-f]{3,8}\b|[a-z]+", RegexOptions.Compiled);
+
+        private static readonly HashSet<string> BlockTags = new HashSet<string>
+        {
+            "address", "article", "aside", "blockquote", "body", "caption", "center", "dd", "details", "dialog", "dir",
+            "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+            "header", "hgroup", "hr", "html", "legend", "li", "listing", "main", "menu", "nav", "ol", "p", "plaintext",
+            "pre", "search", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul", "xmp"
+        };
+
+        // Never rendered: metadata, scripts, and embedded content HomeNet can't display yet
+        private static readonly HashSet<string> SkippedTags = new HashSet<string>
+        {
+            "head", "title", "meta", "link", "script", "style", "template", "base", "svg", "math", "iframe", "frame",
+            "frameset", "object", "embed", "video", "audio", "canvas", "map", "area", "param", "source", "track",
+            "noembed", "datalist"
+        };
+
+        // Replaced elements that always stay inline, whatever they contain
+        private static readonly HashSet<string> AtomicInlineTags = new HashSet<string>
+        {
+            "img", "input", "select", "textarea", "button", "br", "wbr"
+        };
+
+        private static readonly HashSet<string> BlockDisplayValues = new HashSet<string>
+        {
+            "block", "flex", "grid", "list-item", "table", "flow-root"
+        };
+
+        // Link and form handlers keep this renderer alive for as long as the page is shown, so the heavy state
+        // (rule index, style cache = the whole DOM, image cache) is released at the end of Render via ReleaseRenderState.
+        private CssRuleIndex _css;
+        private readonly Action<string, Dictionary<string, string>, string> _onNavigate;
+        private readonly string _basePageUrl;
+        private readonly CancellationToken _cancellationToken;
+        private readonly int _imageDecodeWidth;
+        private readonly Dictionary<DomNode, Dictionary<string, string>> _styleCache = new Dictionary<DomNode, Dictionary<string, string>>();
+        private readonly Dictionary<DomNode, bool> _blockDescendantCache = new Dictionary<DomNode, bool>();
+        private readonly Dictionary<string, Task<BitmapSource>> _imageCache = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
+        private int _formCounter;
+        private readonly double _viewportWidth;
+        private readonly double _pixelsPerDip;
+        // Replaced in Render with the page's own font
+        private Typeface _regularTypeface = new Typeface(SystemFonts.MessageFontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+        private Typeface _boldTypeface = new Typeface(SystemFonts.MessageFontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+
+        /// <param name="cancellationToken">Cancelled when the tab leaves this page; pending image downloads stop.</param>
+        /// <param name="viewportWidth">Width of the page viewer in device-independent pixels; drives table layout and image sizes.</param>
+        public FlowDocumentRenderer(List<CssRule> rules, Action<string, Dictionary<string, string>, string> onNavigate, string basePageUrl, CancellationToken cancellationToken = default, double viewportWidth = 0)
+        {
+            _css = new CssRuleIndex(rules ?? new List<CssRule>());
+            _onNavigate = onNavigate;
+            _basePageUrl = basePageUrl ?? string.Empty;
+            _cancellationToken = cancellationToken;
+            _viewportWidth = viewportWidth > 0 ? viewportWidth : FallbackViewportWidth;
+
+            double dpiScale = GetDpiScale();
+            _pixelsPerDip = dpiScale;
+            _imageDecodeWidth = (int)Math.Ceiling(_viewportWidth * dpiScale);
+        }
+
+        // Images are never shown wider than the viewport, so decoding more pixels than that at the screen's DPI
+        // only wastes memory. Must be called on the UI thread.
+        private static double GetDpiScale()
+        {
+            try
+            {
+                Window window = Application.Current?.MainWindow;
+                if (window != null) return Math.Max(1.0, VisualTreeHelper.GetDpi(window).DpiScaleX);
+            }
+            catch (InvalidOperationException)
+            {
+                // Not on the UI thread or no window yet: assume 100%
+            }
+            return 1.0;
+        }
+
+        public void Render(DomNode document, FlowDocument flowDoc)
+        {
+            flowDoc.Blocks.Clear();
+            flowDoc.Background = Brushes.White;
+            flowDoc.Foreground = Brushes.Black;
+            flowDoc.FontSize = BaseFontSize;
+
+            DomNode body = document.FindFirst("body") ?? document;
+            DomNode html = document.FindFirst("html");
+
+            var rootCtx = new RenderContext { FontSize = BaseFontSize };
+            var rootSection = new Section { Margin = new Thickness(0) };
+
+            // Page background: body first, then html (many sites set it on html), then the legacy bgcolor attribute
+            Dictionary<string, string> bodyStyles = GetStyles(body);
+            Dictionary<string, string> htmlStyles = html != null ? GetStyles(html) : EmptyStyles;
+            Brush pageBackground = ParseBackground(bodyStyles) ?? ParseBackground(htmlStyles) ?? ParseCssColor(body.GetAttribute("bgcolor"));
+            if (pageBackground != null) flowDoc.Background = pageBackground;
+
+            Brush pageForeground = ParseCssColor(GetStyle(bodyStyles, "color")) ?? ParseCssColor(GetStyle(htmlStyles, "color")) ?? ParseCssColor(body.GetAttribute("text"));
+            if (pageForeground != null) flowDoc.Foreground = pageForeground;
+
+            string fontSize = GetStyle(bodyStyles, "font-size") ?? GetStyle(htmlStyles, "font-size");
+            double? parsedSize = ParseFontSize(fontSize, BaseFontSize);
+            if (parsedSize.HasValue)
+            {
+                rootCtx.FontSize = parsedSize.Value;
+                flowDoc.FontSize = parsedSize.Value;
+            }
+
+            FontFamily family = ParseFontFamily(GetStyle(bodyStyles, "font-family") ?? GetStyle(htmlStyles, "font-family"));
+            if (family != null) flowDoc.FontFamily = family;
+
+            // Used to measure text for table column widths
+            _regularTypeface = new Typeface(flowDoc.FontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
+            _boldTypeface = new Typeface(flowDoc.FontFamily, FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+
+            // The page edge is the body's margin (8px in every browser's default stylesheet) plus its padding
+            Thickness bodyMargin = new Thickness(8);
+            ReadSides(bodyStyles, "margin-", rootCtx.FontSize, ref bodyMargin);
+            Thickness bodyPadding = new Thickness(0);
+            ReadSides(bodyStyles, "padding-", rootCtx.FontSize, ref bodyPadding);
+            flowDoc.PagePadding = new Thickness(
+                bodyMargin.Left + bodyPadding.Left, bodyMargin.Top + bodyPadding.Top,
+                bodyMargin.Right + bodyPadding.Right, bodyMargin.Bottom + bodyPadding.Bottom);
+
+            rootCtx.AvailableWidth = Math.Max(100, _viewportWidth - Horizontal(flowDoc.PagePadding) - SystemParameters.VerticalScrollBarWidth);
+
+            RenderBlockChildren(body, rootSection.Blocks, rootCtx);
+            CollapseMargins(rootSection.Blocks);
+
+            if (rootSection.Blocks.Count == 0)
+            {
+                // Nothing recognisable: show the page's text instead of a blank screen
+                string text = CollapseWhitespace(body.GetTextContent()).Trim();
+                if (text.Length > 0)
+                {
+                    rootSection.Blocks.Add(new Paragraph(new Run(text)));
+                }
+            }
+
+            flowDoc.Blocks.Add(rootSection);
+            ReleaseRenderState();
+        }
+
+        // Everything below is only needed while building the document. Clearing it lets the GC reclaim the DOM,
+        // the computed styles and the per-page image cache even though event handlers still reference this renderer.
+        private void ReleaseRenderState()
+        {
+            _styleCache.Clear();
+            _blockDescendantCache.Clear();
+            _imageCache.Clear(); // started loads keep their own reference to their task
+            _css = null;
+        }
+
+        #region Block rendering
+
+        // Renders the children of a block container. Consecutive inline children are gathered into anonymous paragraphs.
+        private void RenderBlockChildren(DomNode parent, BlockCollection target, RenderContext ctx)
+        {
+            Paragraph pending = null;
+            InlineCollection pendingInlines = null;
+            InlineState state = null;
+
+            foreach (DomNode child in parent.Children)
+            {
+                if (child.IsElement && ShouldSkip(child)) continue;
+
+                if (child.IsElement && IsBlockLevel(child))
+                {
+                    FlushParagraph(pending, state, target);
+                    pending = null;
+                    RenderBlockElement(child, target, ctx);
+                    continue;
+                }
+
+                if (pending == null)
+                {
+                    // Whitespace between blocks doesn't deserve its own paragraph
+                    if (child.IsText && !ctx.Preformatted && IsCollapsibleWhitespace(child.Text)) continue;
+
+                    pending = new Paragraph { Margin = new Thickness(0) };
+                    state = new InlineState();
+                    pendingInlines = WrapInContextLink(pending.Inlines, ctx);
+                }
+
+                RenderInline(child, pendingInlines, ctx, state);
+            }
+
+            FlushParagraph(pending, state, target);
+        }
+
+        private void RenderBlockElement(DomNode node, BlockCollection target, RenderContext ctx)
+        {
+            if (ShouldSkip(node)) return;
+
+            if (ctx.Depth > MaxRenderDepth)
+            {
+                string text = CollapseWhitespace(node.GetTextContent()).Trim();
+                if (text.Length > 0) target.Add(new Paragraph(new Run(text)) { Margin = new Thickness(0) });
+                return;
+            }
+
+            Dictionary<string, string> styles = GetStyles(node);
+            RenderContext childCtx = ctx.Derive();
+            string tag = node.TagName;
+
+            switch (tag)
+            {
+                case "ul":
+                case "ol":
+                case "menu":
+                case "dir":
+                    RenderList(node, target, childCtx, styles);
+                    return;
+
+                case "table":
+                    RenderTable(node, target, childCtx, styles);
+                    return;
+
+                case "pre":
+                case "listing":
+                case "xmp":
+                case "plaintext":
+                    RenderPre(node, target, childCtx, styles);
+                    return;
+
+                case "hr":
+                    target.Add(new BlockUIContainer(new Separator()) { Margin = new Thickness(0, ctx.FontSize * 0.5, 0, ctx.FontSize * 0.5) });
+                    return;
+            }
+
+            if (tag == "form")
+            {
+                childCtx.Form = CreateFormContext(node);
+            }
+
+            if (tag == "a" && ctx.LinkHref == null)
+            {
+                string href = node.GetAttribute("href");
+                if (!string.IsNullOrWhiteSpace(href)) childCtx.LinkHref = href;
+            }
+
+            if (!HasBlockDescendant(node))
+            {
+                // Only inline content: the element becomes a single Paragraph
+                var paragraph = new Paragraph();
+                ApplyBlockDefaults(node, paragraph, childCtx);
+                ApplyTextStyles(paragraph, styles, childCtx);
+                ApplyBlockAlignment(paragraph, node, styles);
+                ApplyBoxStyles(paragraph, styles, childCtx);
+                ShrinkAvailableWidth(childCtx, paragraph);
+
+                var state = new InlineState();
+                InlineCollection inlines = WrapInContextLink(paragraph.Inlines, childCtx);
+                foreach (DomNode child in node.Children)
+                {
+                    RenderInline(child, inlines, childCtx, state);
+                }
+
+                FlushParagraph(paragraph, state, target);
+                return;
+            }
+
+            var section = new Section();
+            bool styled = ApplyBlockDefaults(node, section, childCtx)
+                        | ApplyTextStyles(section, styles, childCtx)
+                        | ApplyBlockAlignment(section, node, styles)
+                        | ApplyBoxStyles(section, styles, childCtx);
+
+            if (!styled)
+            {
+                // Unstyled wrapper (typical <div> soup): flatten it so WPF doesn't have to lay out hundreds of nested Sections
+                RenderBlockChildren(node, target, childCtx);
+                return;
+            }
+
+            ShrinkAvailableWidth(childCtx, section);
+            RenderBlockChildren(node, section.Blocks, childCtx);
+            if (section.Blocks.Count > 0)
+            {
+                target.Add(section);
+            }
+        }
+
+        private void RenderList(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles)
+        {
+            bool ordered = node.TagName == "ol";
+            bool topLevel = ctx.ListDepth == 0;
+
+            var list = new List
+            {
+                // Browser defaults: margin 1em 0 (none for nested lists), padding-left 40px
+                Margin = new Thickness(0, topLevel ? ctx.FontSize : 0, 0, topLevel ? ctx.FontSize : 0),
+                Padding = new Thickness(40, 0, 0, 0),
+                MarkerOffset = ctx.FontSize * 0.5
+            };
+
+            if (ordered)
+            {
+                list.MarkerStyle = GetOrderedMarker(node.GetAttribute("type"));
+                if (int.TryParse(node.GetAttribute("start"), out int start) && start > 0)
+                {
+                    list.StartIndex = start;
+                }
+            }
+            else
+            {
+                int depth = ctx.ListDepth % 3;
+                list.MarkerStyle = depth == 0 ? TextMarkerStyle.Disc : depth == 1 ? TextMarkerStyle.Circle : TextMarkerStyle.Square;
+            }
+
+            TextMarkerStyle? cssMarker = ParseListStyle(GetStyle(styles, "list-style-type") ?? GetStyle(styles, "list-style"));
+            if (cssMarker.HasValue)
+            {
+                list.MarkerStyle = cssMarker.Value;
+                if (cssMarker.Value == TextMarkerStyle.None) list.Padding = new Thickness(0);
+            }
+
+            ApplyTextStyles(list, styles, ctx);
+            ApplyBoxStyles(list, styles, ctx);
+            ShrinkAvailableWidth(ctx, list);
+            ctx.ListDepth++;
+
+            foreach (DomNode child in node.Children)
+            {
+                if (child.IsText)
+                {
+                    if (IsCollapsibleWhitespace(child.Text)) continue;
+                }
+                else if (!child.IsElement || ShouldSkip(child))
+                {
+                    continue;
+                }
+
+                var item = new ListItem();
+                RenderContext itemCtx = ctx.Derive();
+
+                if (child.Is("li"))
+                {
+                    ApplyTextStyles(item, GetStyles(child), itemCtx);
+                    RenderBlockChildren(child, item.Blocks, itemCtx);
+
+                    // Keep empty items so numbering stays right
+                    if (item.Blocks.Count == 0) item.Blocks.Add(new Paragraph { Margin = new Thickness(0) });
+                }
+                else
+                {
+                    // Stray content directly inside <ul>/<ol>
+                    RenderSingleNode(child, item.Blocks, itemCtx);
+                    if (item.Blocks.Count == 0) continue;
+                }
+
+                list.ListItems.Add(item);
+            }
+
+            if (list.ListItems.Count > 0)
+            {
+                target.Add(list);
+            }
+        }
+
+        private sealed class PlacedCell
+        {
+            public DomNode Node;
+            public int Column;
+            public int ColumnSpan;
+            public int RowSpan;
+        }
+
+        private sealed class PlacedRow
+        {
+            public DomNode Node;
+            public readonly List<PlacedCell> Cells = new List<PlacedCell>();
+        }
+
+        // Tables follow the CSS automatic table layout: every column is measured (narrowest = longest word or image,
+        // widest = all content on one line), then the available width is shared out. Narrow columns like "1." stay narrow.
+        private void RenderTable(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles)
+        {
+            var rows = new List<DomNode>();
+            DomNode caption = null;
+            CollectTableRows(node, rows, ref caption, 0);
+
+            if (rows.Count == 0)
+            {
+                RenderBlockChildren(node, target, ctx);
+                return;
+            }
+
+            // HTML defaults: cellpadding 1, cellspacing 2
+            bool bordered = int.TryParse(node.GetAttribute("border"), out int border) && border > 0;
+            double cellPadding = ParseAttributeNumber(node.GetAttribute("cellpadding"), 1, 0, 100);
+            double cellSpacing = ParseAttributeNumber(node.GetAttribute("cellspacing"), 2, 0, 100);
+
+            var table = new Table
+            {
+                CellSpacing = cellSpacing,
+                Margin = new Thickness(0)
+            };
+
+            if (bordered)
+            {
+                table.BorderBrush = BorderGray;
+                table.BorderThickness = new Thickness(Math.Min(border, 20));
+            }
+
+            Brush tableBg = ParseCssColor(node.GetAttribute("bgcolor"));
+            if (tableBg != null) table.Background = tableBg;
+            ApplyTextStyles(table, styles, ctx);
+            ApplyBoxStyles(table, styles, ctx);
+            TextAlignment? tableAlign = ParseTextAlign(GetStyle(styles, "text-align"));
+            if (tableAlign.HasValue) table.TextAlignment = tableAlign.Value;
+
+            // Width the table may use: its own width attribute or CSS, capped by the containing block
+            double containerWidth = Math.Max(16, ctx.AvailableWidth - Horizontal(table.Margin) - Horizontal(table.Padding) - Horizontal(table.BorderThickness));
+            double? requestedWidth = ParseWidthSpec(GetStyle(styles, "width") ?? node.GetAttribute("width"), containerWidth);
+            double? maxWidth = ParseWidthSpec(GetStyle(styles, "max-width"), containerWidth);
+            bool fillWidth = requestedWidth.HasValue;
+            double tableWidth = Math.Min(requestedWidth ?? containerWidth, containerWidth);
+            if (maxWidth.HasValue) tableWidth = Math.Min(tableWidth, maxWidth.Value);
+
+            // 1. Place cells on a grid; a rowspan keeps its columns occupied in the rows below
+            var placedRows = new List<PlacedRow>();
+            var occupied = new List<int>();
+            foreach (DomNode rowNode in rows)
+            {
+                if (ShouldSkip(rowNode)) continue;
+
+                var placedRow = new PlacedRow { Node = rowNode };
+                int column = 0;
+                foreach (DomNode cellNode in rowNode.Children)
+                {
+                    if (!cellNode.Is("td", "th") || ShouldSkip(cellNode)) continue;
+
+                    while (column < occupied.Count && occupied[column] > 0) column++;
+                    int colSpan = ParseSpan(cellNode.GetAttribute("colspan"));
+                    int rowSpan = ParseSpan(cellNode.GetAttribute("rowspan"));
+                    while (occupied.Count < column + colSpan) occupied.Add(0);
+                    for (int k = 0; k < colSpan; k++) occupied[column + k] = Math.Max(occupied[column + k], rowSpan);
+
+                    placedRow.Cells.Add(new PlacedCell { Node = cellNode, Column = column, ColumnSpan = colSpan, RowSpan = rowSpan });
+                    column += colSpan;
+                }
+
+                for (int k = 0; k < occupied.Count; k++)
+                {
+                    if (occupied[k] > 0) occupied[k]--;
+                }
+
+                if (placedRow.Cells.Count > 0) placedRows.Add(placedRow);
+            }
+
+            int columnCount = occupied.Count;
+            if (placedRows.Count == 0 || columnCount == 0) return;
+
+            // 2. Measure every column (single-column cells first, then spanning cells widen what they span)
+            var minWidths = new double[columnCount];
+            var maxWidths = new double[columnCount];
+            var fixedWidths = new double?[columnCount];
+            var percentWidths = new double?[columnCount];
+
+            for (int pass = 0; pass < 2; pass++)
+            {
+                foreach (PlacedRow placedRow in placedRows)
+                {
+                    foreach (PlacedCell cell in placedRow.Cells)
+                    {
+                        bool single = cell.ColumnSpan == 1;
+                        if ((pass == 0) != single) continue;
+
+                        Dictionary<string, string> cellStyles = GetStyles(cell.Node);
+                        double cellFont = ParseFontSize(GetStyle(cellStyles, "font-size"), ctx.FontSize) ?? ctx.FontSize;
+                        MeasureContent(cell.Node, cellFont, cell.Node.TagName == "th", out double min, out double max);
+
+                        string whiteSpace = GetStyle(cellStyles, "white-space")?.ToLowerInvariant();
+                        if (cell.Node.HasAttribute("nowrap") || whiteSpace == "nowrap" || whiteSpace == "pre") min = max;
+
+                        double extra = Horizontal(GetCellPadding(cellStyles, cellPadding, cellFont)) + (bordered ? 2 : 0);
+                        min += extra;
+                        max += extra;
+
+                        string widthSpec = GetStyle(cellStyles, "width") ?? cell.Node.GetAttribute("width");
+
+                        if (single)
+                        {
+                            int c = cell.Column;
+                            minWidths[c] = Math.Max(minWidths[c], min);
+                            maxWidths[c] = Math.Max(maxWidths[c], max);
+
+                            if (TryParsePercent(widthSpec, out double percent))
+                            {
+                                percentWidths[c] = Math.Max(percentWidths[c] ?? 0, percent);
+                            }
+                            else
+                            {
+                                double? pixels = ParseCssLength(widthSpec, cellFont, allowPercent: false);
+                                if (pixels.HasValue && pixels.Value > 0) fixedWidths[c] = Math.Max(fixedWidths[c] ?? 0, pixels.Value + extra);
+                            }
+                        }
+                        else
+                        {
+                            int last = Math.Min(columnCount, cell.Column + cell.ColumnSpan);
+                            int span = last - cell.Column;
+                            double spannedMin = 0, spannedMax = 0;
+                            for (int c = cell.Column; c < last; c++)
+                            {
+                                spannedMin += minWidths[c];
+                                spannedMax += maxWidths[c];
+                            }
+                            // Extra width goes to the spanned columns in proportion to their content (like browsers do),
+                            // not evenly: a wide search box spanning "1." and the results column must not widen "1."
+                            double spacing = cellSpacing * (span - 1);
+                            double minDeficit = Math.Max(0, min - spannedMin - spacing);
+                            double maxDeficit = Math.Max(0, max - spannedMax - spacing);
+                            for (int c = cell.Column; c < last; c++)
+                            {
+                                double share = spannedMax > 0 ? maxWidths[c] / spannedMax : 1.0 / span;
+                                minWidths[c] += minDeficit * share;
+                                maxWidths[c] += maxDeficit * share;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int c = 0; c < columnCount; c++)
+            {
+                if (fixedWidths[c].HasValue)
+                {
+                    // A width on a cell is a request; it never squeezes content below its narrowest form
+                    minWidths[c] = maxWidths[c] = Math.Max(fixedWidths[c].Value, minWidths[c]);
+                }
+                maxWidths[c] = Math.Max(maxWidths[c], minWidths[c]);
+            }
+
+            // 3. Share out the width: percentages first, then fixed columns, then auto columns
+            double available = Math.Max(0, tableWidth - cellSpacing * (columnCount + 1));
+            var widths = new double[columnCount];
+            double used = 0;
+            double autoMin = 0, autoMax = 0;
+
+            for (int c = 0; c < columnCount; c++)
+            {
+                if (percentWidths[c].HasValue)
+                {
+                    widths[c] = Math.Max(minWidths[c], available * percentWidths[c].Value / 100.0);
+                    used += widths[c];
+                }
+                else if (fixedWidths[c].HasValue)
+                {
+                    widths[c] = maxWidths[c];
+                    used += widths[c];
+                }
+                else
+                {
+                    autoMin += minWidths[c];
+                    autoMax += maxWidths[c];
+                }
+            }
+
+            double remaining = Math.Max(0, available - used);
+            bool squeezed = autoMax > remaining;
+
+            for (int c = 0; c < columnCount; c++)
+            {
+                if (percentWidths[c].HasValue || fixedWidths[c].HasValue) continue;
+
+                if (!squeezed)
+                {
+                    widths[c] = maxWidths[c];
+                    if (fillWidth && autoMax > 0) widths[c] += (remaining - autoMax) * maxWidths[c] / autoMax;
+                }
+                else if (autoMin >= remaining || autoMax - autoMin <= 0)
+                {
+                    widths[c] = minWidths[c];
+                }
+                else
+                {
+                    double ratio = (remaining - autoMin) / (autoMax - autoMin);
+                    widths[c] = minWidths[c] + (maxWidths[c] - minWidths[c]) * ratio;
+                }
+            }
+
+            // 4. A table that fills its container uses proportional (star) widths so it follows window resizes;
+            //    columns that can't wrap (or have a fixed width) keep their exact size. Otherwise the table shrinks to fit its content.
+            bool stretch = fillWidth || squeezed || percentWidths.Any(p => p.HasValue);
+            for (int c = 0; c < columnCount; c++)
+            {
+                bool rigid = fixedWidths[c].HasValue || maxWidths[c] - minWidths[c] < 1;
+                double w = Math.Max(1, widths[c]);
+                table.Columns.Add(new TableColumn
+                {
+                    Width = stretch && !rigid ? new GridLength(w, GridUnitType.Star) : new GridLength(w)
+                });
+            }
+
+            // 5. Build rows and cells; each cell's content knows how wide its column is
+            var group = new TableRowGroup();
+            foreach (PlacedRow placedRow in placedRows)
+            {
+                var row = new TableRow();
+                Brush rowBg = ParseCssColor(placedRow.Node.GetAttribute("bgcolor"));
+                if (rowBg != null) row.Background = rowBg;
+                RenderContext rowCtx = ctx.Derive();
+                ApplyTextStyles(row, GetStyles(placedRow.Node), rowCtx);
+                TextAlignment? rowAlign = ParseTextAlign(placedRow.Node.GetAttribute("align"));
+
+                foreach (PlacedCell placed in placedRow.Cells)
+                {
+                    DomNode cellNode = placed.Node;
+                    Dictionary<string, string> cellStyles = GetStyles(cellNode);
+                    RenderContext cellCtx = rowCtx.Derive();
+
+                    var cell = new TableCell
+                    {
+                        ColumnSpan = placed.ColumnSpan,
+                        RowSpan = placed.RowSpan
+                    };
+
+                    if (bordered)
+                    {
+                        cell.BorderBrush = BorderGray;
+                        cell.BorderThickness = new Thickness(1);
+                    }
+
+                    if (cellNode.TagName == "th")
+                    {
+                        cell.FontWeight = FontWeights.Bold;
+                        cell.TextAlignment = TextAlignment.Center;
+                    }
+
+                    TextAlignment? align = ParseTextAlign(cellNode.GetAttribute("align")) ?? rowAlign;
+                    if (align.HasValue) cell.TextAlignment = align.Value;
+
+                    Brush cellBg = ParseCssColor(cellNode.GetAttribute("bgcolor"));
+                    if (cellBg != null) cell.Background = cellBg;
+
+                    ApplyTextStyles(cell, cellStyles, cellCtx);
+                    TextAlignment? cssAlign = ParseTextAlign(GetStyle(cellStyles, "text-align"));
+                    if (cssAlign.HasValue) cell.TextAlignment = cssAlign.Value;
+
+                    cell.Padding = GetCellPadding(cellStyles, cellPadding, cellCtx.FontSize);
+                    if (ReadBorder(cellStyles, out Thickness cellBorder, out string cellBorderColor))
+                    {
+                        cell.BorderThickness = cellBorder;
+                        cell.BorderBrush = ParseCssColor(cellBorderColor) ?? BorderGray;
+                    }
+
+                    double cellWidth = cellSpacing * (placed.ColumnSpan - 1);
+                    for (int c = placed.Column; c < Math.Min(columnCount, placed.Column + placed.ColumnSpan); c++) cellWidth += widths[c];
+                    cellCtx.AvailableWidth = Math.Max(16, cellWidth - Horizontal(cell.Padding) - Horizontal(cell.BorderThickness));
+
+                    RenderBlockChildren(cellNode, cell.Blocks, cellCtx);
+                    row.Cells.Add(cell);
+                }
+
+                group.Rows.Add(row);
+            }
+
+            table.RowGroups.Add(group);
+
+            if (caption != null)
+            {
+                var captionParagraph = new Paragraph { Margin = new Thickness(0), TextAlignment = TextAlignment.Center };
+                var state = new InlineState();
+                foreach (DomNode child in caption.Children)
+                {
+                    RenderInline(child, captionParagraph.Inlines, ctx, state);
+                }
+                FlushParagraph(captionParagraph, state, target);
+            }
+
+            target.Add(table);
+        }
+
+        private static Thickness GetCellPadding(Dictionary<string, string> cellStyles, double cellPadding, double fontSize)
+        {
+            Thickness padding = new Thickness(cellPadding);
+            ReadSides(cellStyles, "padding-", fontSize, ref padding);
+            return padding;
+        }
+
+        #region Content measurement (for table column widths)
+
+        private sealed class LineMeasure
+        {
+            public double Line;  // width of the line being built
+            public double Max;   // widest finished line
+            public double Min;   // widest thing that can't be wrapped (a word, an image, a control)
+
+            public void EndLine()
+            {
+                Max = Math.Max(Max, Line);
+                Line = 0;
+            }
+
+            public void AddAtomic(double width)
+            {
+                Line += width;
+                Min = Math.Max(Min, width);
+            }
+        }
+
+        private void MeasureContent(DomNode container, double fontSize, bool bold, out double min, out double max)
+        {
+            var measure = new LineMeasure();
+            foreach (DomNode child in container.Children)
+            {
+                MeasureNode(child, fontSize, bold, false, measure, 0);
+            }
+            measure.EndLine();
+            min = measure.Min;
+            max = Math.Max(measure.Max, measure.Min);
+        }
+
+        private void MeasureNode(DomNode node, double fontSize, bool bold, bool preformatted, LineMeasure measure, int depth)
+        {
+            if (depth > 60) return;
+
+            if (node.IsText)
+            {
+                if (preformatted)
+                {
+                    string[] lines = node.Text.Split('\n');
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        if (i > 0) measure.EndLine();
+                        measure.Line += MeasureText(lines[i], fontSize, bold);
+                        measure.Min = Math.Max(measure.Min, measure.Line);
+                    }
+                    return;
+                }
+
+                string text = CollapseWhitespace(node.Text);
+                if (text.Trim().Length == 0)
+                {
+                    if (measure.Line > 0) measure.Line += MeasureText(" ", fontSize, bold);
+                    return;
+                }
+
+                measure.Line += MeasureText(text, fontSize, bold);
+
+                string longest = string.Empty;
+                foreach (string word in text.Split(' '))
+                {
+                    if (word.Length > longest.Length) longest = word;
+                }
+                measure.Min = Math.Max(measure.Min, MeasureText(longest, fontSize, bold));
+                return;
+            }
+
+            if (!node.IsElement || ShouldSkip(node)) return;
+
+            string tag = node.TagName;
+            Dictionary<string, string> styles = GetStyles(node);
+
+            double size = ParseFontSize(GetStyle(styles, "font-size"), fontSize) ?? fontSize;
+            if (tag.Length == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6')
+            {
+                double[] sizeScale = { 2.0, 1.5, 1.17, 1.0, 0.83, 0.67 };
+                size = fontSize * sizeScale[tag[1] - '1'];
+            }
+
+            string weight = GetStyle(styles, "font-weight")?.ToLowerInvariant();
+            bool childBold = bold || tag == "b" || tag == "strong" || tag == "th" || (tag.Length == 2 && tag[0] == 'h' && char.IsDigit(tag[1]))
+                             || weight == "bold" || weight == "bolder" || (int.TryParse(weight, out int w) && w >= 600);
+
+            string whiteSpace = GetStyle(styles, "white-space")?.ToLowerInvariant();
+            bool childPre = (preformatted || tag == "pre" || tag == "listing" || tag == "xmp" || whiteSpace == "pre" || whiteSpace == "pre-wrap")
+                            && whiteSpace != "normal";
+
+            switch (tag)
+            {
+                case "br":
+                    measure.EndLine();
+                    return;
+
+                case "img":
+                    double imageWidth = ParseCssLength(GetStyle(styles, "width"), size, allowPercent: false)
+                                        ?? ParseAttributeNumber(node.GetAttribute("width"), 0, 0, 10000);
+                    measure.AddAtomic(Math.Min(imageWidth, _viewportWidth));
+                    return;
+
+                case "input":
+                    string type = node.GetAttribute("type").Trim().ToLowerInvariant();
+                    if (type == "hidden") return;
+                    if (type == "checkbox" || type == "radio") measure.AddAtomic(ControlFontSize + 8);
+                    else if (type == "submit" || type == "button" || type == "reset" || type == "image")
+                        measure.AddAtomic(MeasureText(FirstNonEmpty(node.GetAttribute("value"), "Submit"), ControlFontSize, false) + 28);
+                    else measure.AddAtomic(GetInputWidth(node) + 4);
+                    return;
+
+                case "button":
+                    measure.AddAtomic(MeasureText(CollapseWhitespace(node.GetTextContent()).Trim(), ControlFontSize, false) + 28);
+                    return;
+
+                case "select":
+                    double widestOption = 0;
+                    foreach (DomNode option in node.Descendants())
+                    {
+                        if (option.Is("option")) widestOption = Math.Max(widestOption, MeasureText(CollapseWhitespace(option.GetTextContent()).Trim(), ControlFontSize, false));
+                    }
+                    measure.AddAtomic(widestOption + 40);
+                    return;
+
+                case "textarea":
+                    int cols = (int)ParseAttributeNumber(node.GetAttribute("cols"), 20, 1, 500);
+                    measure.AddAtomic(cols * MeasureText("0", ControlFontSize, false) + 20);
+                    return;
+
+                case "table":
+                    // A nested table is as wide as its widest row of cells
+                    measure.EndLine();
+                    var nestedRows = new List<DomNode>();
+                    DomNode nestedCaption = null;
+                    CollectTableRows(node, nestedRows, ref nestedCaption, 0);
+                    foreach (DomNode nestedRow in nestedRows)
+                    {
+                        double rowMin = 0, rowMax = 0;
+                        foreach (DomNode nestedCell in nestedRow.Children)
+                        {
+                            if (!nestedCell.Is("td", "th") || ShouldSkip(nestedCell)) continue;
+                            MeasureContent(nestedCell, size, childBold || nestedCell.TagName == "th", out double cellMin, out double cellMax);
+                            rowMin += cellMin + 6;
+                            rowMax += cellMax + 6;
+                        }
+                        measure.Min = Math.Max(measure.Min, rowMin);
+                        measure.Max = Math.Max(measure.Max, rowMax);
+                    }
+                    return;
+            }
+
+            bool block = IsBlockLevel(node);
+            if (block) measure.EndLine();
+
+            // List and blockquote indentation counts towards the width
+            double indent = tag == "ul" || tag == "ol" || tag == "blockquote" || tag == "dd" ? 40 : 0;
+            if (indent > 0) measure.Line += indent;
+
+            foreach (DomNode child in node.Children)
+            {
+                MeasureNode(child, size, childBold, childPre, measure, depth + 1);
+                if (indent > 0 && measure.Line == 0) measure.Line = indent;
+            }
+
+            if (block)
+            {
+                measure.EndLine();
+            }
+        }
+
+        private double MeasureText(string text, double fontSize, bool bold)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+
+            var formatted = new FormattedText(
+                text,
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                bold ? _boldTypeface : _regularTypeface,
+                Math.Max(1, fontSize),
+                Brushes.Black,
+                _pixelsPerDip);
+
+            return formatted.WidthIncludingTrailingWhitespace;
+        }
+
+        // "600", "600px", "50%", "20em" -> pixels relative to the container; "auto" and unknown units -> null
+        private static double? ParseWidthSpec(string value, double containerWidth)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            if (TryParsePercent(value, out double percent)) return containerWidth * percent / 100.0;
+
+            double? pixels = ParseCssLength(value, BaseFontSize, allowPercent: false);
+            return pixels.HasValue && pixels.Value > 0 ? pixels : null;
+        }
+
+        private static bool TryParsePercent(string value, out double percent)
+        {
+            percent = 0;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            value = value.Trim();
+            if (!value.EndsWith("%")) return false;
+
+            double? number = ParseNumber(value.Substring(0, value.Length - 1));
+            if (!number.HasValue || number.Value <= 0) return false;
+            percent = Math.Min(number.Value, 100);
+            return true;
+        }
+
+        #endregion
+
+        // Finds the rows of a table, looking through thead/tbody/tfoot and wrappers like a misplaced <form>, but not nested tables
+        private static void CollectTableRows(DomNode container, List<DomNode> rows, ref DomNode caption, int depth)
+        {
+            bool containerAddedAsRow = false;
+
+            foreach (DomNode child in container.Children)
+            {
+                if (!child.IsElement) continue;
+
+                switch (child.TagName)
+                {
+                    case "tr":
+                        rows.Add(child);
+                        break;
+
+                    case "td":
+                    case "th":
+                        // Cells without a <tr>: treat the container itself as the row
+                        if (!containerAddedAsRow)
+                        {
+                            rows.Add(container);
+                            containerAddedAsRow = true;
+                        }
+                        break;
+
+                    case "caption":
+                        if (caption == null) caption = child;
+                        break;
+
+                    case "table":
+                    case "colgroup":
+                    case "col":
+                        break;
+
+                    default:
+                        if (depth < 3) CollectTableRows(child, rows, ref caption, depth + 1);
+                        break;
+                }
+            }
+        }
+
+        private void RenderPre(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles)
+        {
+            ctx.Preformatted = true;
+            ctx.FontSize *= MonospaceScale;
+
+            var paragraph = new Paragraph
+            {
+                FontFamily = MonospaceFont,
+                FontSize = ctx.FontSize,
+                Margin = new Thickness(0, BaseFontSize, 0, BaseFontSize)
+            };
+            ApplyTextStyles(paragraph, styles, ctx);
+            ApplyBoxStyles(paragraph, styles, ctx);
+
+            var state = new InlineState { SkipLeadingNewline = true };
+            InlineCollection inlines = WrapInContextLink(paragraph.Inlines, ctx);
+            foreach (DomNode child in node.Children)
+            {
+                RenderInline(child, inlines, ctx, state);
+            }
+
+            if (state.HasContent)
+            {
+                target.Add(paragraph);
+            }
+        }
+
+        private void RenderSingleNode(DomNode node, BlockCollection target, RenderContext ctx)
+        {
+            if (node.IsElement && IsBlockLevel(node))
+            {
+                RenderBlockElement(node, target, ctx);
+                return;
+            }
+
+            var paragraph = new Paragraph { Margin = new Thickness(0) };
+            var state = new InlineState();
+            RenderInline(node, WrapInContextLink(paragraph.Inlines, ctx), ctx, state);
+            FlushParagraph(paragraph, state, target);
+        }
+
+        private void FlushParagraph(Paragraph paragraph, InlineState state, BlockCollection target)
+        {
+            if (paragraph == null || state == null) return;
+
+            TrimTrailingWhitespace(paragraph.Inlines);
+            if (state.HasContent)
+            {
+                target.Add(paragraph);
+            }
+        }
+
+        // Inside a block-level <a> (e.g. <a href><h3>Title</h3></a>) every paragraph gets its own Hyperlink wrapper
+        private InlineCollection WrapInContextLink(InlineCollection inlines, RenderContext ctx)
+        {
+            if (string.IsNullOrEmpty(ctx.LinkHref)) return inlines;
+
+            Hyperlink link = CreateHyperlink(ctx.LinkHref);
+            inlines.Add(link);
+            return link.Inlines;
+        }
+
+        // Browser default styles, following the HTML spec's user-agent stylesheet (margins in em of the element's font).
+        // Vertical margins are collapsed afterwards by CollapseMargins. Returns true if it changed anything visible.
+        private static bool ApplyBlockDefaults(DomNode node, Block block, RenderContext ctx)
+        {
+            block.Margin = new Thickness(0);
+            double em = ctx.FontSize;
+
+            switch (node.TagName)
+            {
+                case "p":
+                case "dl":
+                    block.Margin = new Thickness(0, em, 0, em);
+                    return true;
+
+                case "h1":
+                case "h2":
+                case "h3":
+                case "h4":
+                case "h5":
+                case "h6":
+                    double[] sizeScale = { 2.0, 1.5, 1.17, 1.0, 0.83, 0.67 };
+                    double[] marginScale = { 0.67, 0.83, 1.0, 1.33, 1.67, 2.33 };
+                    int level = node.TagName[1] - '1';
+                    double size = Math.Round(em * sizeScale[level], 1);
+                    ctx.FontSize = size;
+                    block.FontSize = size;
+                    block.FontWeight = FontWeights.Bold;
+                    block.Margin = new Thickness(0, size * marginScale[level], 0, size * marginScale[level]);
+                    return true;
+
+                case "blockquote":
+                case "figure":
+                    block.Margin = new Thickness(40, em, 40, em);
+                    return true;
+
+                case "fieldset":
+                    block.Margin = new Thickness(2, 0, 2, 0);
+                    block.Padding = new Thickness(0.75 * em, 0.35 * em, 0.75 * em, 0.625 * em);
+                    block.BorderBrush = BorderGray;
+                    block.BorderThickness = new Thickness(2);
+                    return true;
+
+                case "center":
+                case "caption":
+                    block.TextAlignment = TextAlignment.Center;
+                    return true;
+
+                case "dd":
+                case "li": // <li> outside any list
+                    block.Margin = new Thickness(40, 0, 0, 0);
+                    return true;
+
+                case "address":
+                    block.FontStyle = FontStyles.Italic;
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Children of a block can't use the space taken by its margin, border and padding
+        private static void ShrinkAvailableWidth(RenderContext ctx, Block block)
+        {
+            double used = Horizontal(block.Margin) + Horizontal(block.Padding) + Horizontal(block.BorderThickness);
+            ctx.AvailableWidth = Math.Max(16, ctx.AvailableWidth - used);
+        }
+
+        private static double Horizontal(Thickness t) => (double.IsNaN(t.Left) ? 0 : t.Left) + (double.IsNaN(t.Right) ? 0 : t.Right);
+
+        // CSS collapses adjacent vertical margins (the larger one wins); WPF adds them. Run once after rendering.
+        private static void CollapseMargins(IEnumerable<Block> blocks)
+        {
+            Block previous = null;
+            foreach (Block block in blocks)
+            {
+                if (previous != null)
+                {
+                    double previousBottom = previous.Margin.Bottom;
+                    Thickness margin = block.Margin;
+                    if (previousBottom > 0 && margin.Top > 0)
+                    {
+                        block.Margin = new Thickness(margin.Left, Math.Max(0, margin.Top - previousBottom), margin.Right, margin.Bottom);
+                    }
+                }
+
+                switch (block)
+                {
+                    case Section section:
+                        CollapseMargins(section.Blocks);
+                        break;
+                    case List list:
+                        foreach (ListItem item in list.ListItems) CollapseMargins(item.Blocks);
+                        break;
+                    case Table table:
+                        foreach (TableRowGroup group in table.RowGroups)
+                            foreach (TableRow row in group.Rows)
+                                foreach (TableCell cell in row.Cells)
+                                    CollapseMargins(cell.Blocks);
+                        break;
+                }
+
+                previous = block;
+            }
+        }
+
+        // CSS box model on a Block: margin, padding, border and line-height. Returns true if anything visible was set.
+        // WPF doesn't collapse vertical margins like browsers do, and percentage or "auto" values are ignored.
+        private static bool ApplyBoxStyles(Block block, Dictionary<string, string> styles, RenderContext ctx)
+        {
+            if (styles == null || styles.Count == 0) return false;
+            bool applied = false;
+
+            Thickness margin = block.Margin;
+            if (ReadSides(styles, "margin-", ctx.FontSize, ref margin))
+            {
+                block.Margin = margin;
+                applied |= !IsZero(margin);
+            }
+
+            Thickness padding = block.Padding;
+            if (ReadSides(styles, "padding-", ctx.FontSize, ref padding))
+            {
+                block.Padding = padding;
+                applied |= !IsZero(padding);
+            }
+
+            if (ReadBorder(styles, out Thickness border, out string borderColor))
+            {
+                block.BorderThickness = border;
+                if (!IsZero(border))
+                {
+                    block.BorderBrush = ParseCssColor(borderColor) ?? GetStyleColor(styles) ?? Brushes.Black;
+                    applied = true;
+                }
+            }
+
+            string lineHeight = GetStyle(styles, "line-height");
+            if (lineHeight != null && !lineHeight.Equals("normal", StringComparison.OrdinalIgnoreCase))
+            {
+                // Unitless values multiply the font size; lengths are absolute
+                double? number = ParseNumber(lineHeight.Trim());
+                double? pixels = number.HasValue ? number.Value * ctx.FontSize : ParseCssLength(lineHeight, ctx.FontSize, allowPercent: true);
+                if (pixels.HasValue && pixels.Value >= 1)
+                {
+                    block.LineHeight = Math.Min(pixels.Value, 500);
+                    applied = true;
+                }
+            }
+
+            return applied;
+        }
+
+        // Reads prefix + top/right/bottom/left (shorthands are already expanded by CssParser) into an existing Thickness
+        private static bool ReadSides(Dictionary<string, string> styles, string prefix, double emBase, ref Thickness thickness)
+        {
+            bool any = false;
+            double top = thickness.Top, right = thickness.Right, bottom = thickness.Bottom, left = thickness.Left;
+
+            double? Read(string side)
+            {
+                string value = GetStyle(styles, prefix + side);
+                if (value == null) return null;
+                if (value.Equals("auto", StringComparison.OrdinalIgnoreCase)) return 0;
+                double? length = ParseCssLength(value, emBase, allowPercent: false);
+                return length.HasValue ? Math.Max(0, Math.Min(length.Value, 200)) : (double?)null;
+            }
+
+            double? v;
+            if ((v = Read("top")).HasValue) { top = v.Value; any = true; }
+            if ((v = Read("right")).HasValue) { right = v.Value; any = true; }
+            if ((v = Read("bottom")).HasValue) { bottom = v.Value; any = true; }
+            if ((v = Read("left")).HasValue) { left = v.Value; any = true; }
+
+            if (any) thickness = new Thickness(left, top, right, bottom);
+            return any;
+        }
+
+        // Border widths per side; WPF has one brush per element, so the colour of the first visible side is used
+        private static bool ReadBorder(Dictionary<string, string> styles, out Thickness thickness, out string color)
+        {
+            thickness = new Thickness(0);
+            color = null;
+            if (styles == null || styles.Count == 0) return false;
+
+            bool any = false;
+            var widths = new double[4];
+            string[] sides = { "top", "right", "bottom", "left" };
+
+            for (int i = 0; i < 4; i++)
+            {
+                string width = GetStyle(styles, $"border-{sides[i]}-width");
+                string style = GetStyle(styles, $"border-{sides[i]}-style");
+                if (width == null && style == null) continue;
+                any = true;
+
+                style = style?.ToLowerInvariant();
+                if (style == null || style == "none" || style == "hidden") continue;
+
+                double w;
+                switch ((width ?? "medium").ToLowerInvariant())
+                {
+                    case "thin": w = 1; break;
+                    case "medium": w = 3; break;
+                    case "thick": w = 5; break;
+                    default: w = ParseCssLength(width, BaseFontSize, allowPercent: false) ?? 0; break;
+                }
+
+                widths[i] = Math.Max(0, Math.Min(w, 20));
+                if (widths[i] > 0 && color == null)
+                {
+                    string sideColor = GetStyle(styles, $"border-{sides[i]}-color");
+                    if (sideColor != null && !sideColor.Equals("currentcolor", StringComparison.OrdinalIgnoreCase)) color = sideColor;
+                }
+            }
+
+            if (any) thickness = new Thickness(widths[3], widths[0], widths[1], widths[2]);
+            return any;
+        }
+
+        private static Brush GetStyleColor(Dictionary<string, string> styles) => ParseCssColor(GetStyle(styles, "color"));
+
+        private static bool IsZero(Thickness t) => t.Left == 0 && t.Top == 0 && t.Right == 0 && t.Bottom == 0;
+
+        private static string TransformCase(string text, string transform)
+        {
+            switch (transform)
+            {
+                case "uppercase": return text.ToUpperInvariant();
+                case "lowercase": return text.ToLowerInvariant();
+                case "capitalize":
+                    var sb = new StringBuilder(text);
+                    for (int i = 0; i < sb.Length; i++)
+                    {
+                        if ((i == 0 || char.IsWhiteSpace(sb[i - 1])) && char.IsLetter(sb[i]))
+                        {
+                            sb[i] = char.ToUpperInvariant(sb[i]);
+                        }
+                    }
+                    return sb.ToString();
+                default: return text;
+            }
+        }
+
+        private static bool ApplyBlockAlignment(Block block, DomNode node, Dictionary<string, string> styles)
+        {
+            TextAlignment? align = ParseTextAlign(GetStyle(styles, "text-align")) ?? ParseTextAlign(node.GetAttribute("align"));
+            if (!align.HasValue) return false;
+
+            block.TextAlignment = align.Value;
+            return true;
+        }
+
+        #endregion
+
+        #region Inline rendering
+
+        private void RenderInline(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            if (node.IsText)
+            {
+                AppendText(node.Text, target, ctx, state);
+                return;
+            }
+
+            if (!node.IsElement || ShouldSkip(node)) return;
+
+            if (ctx.Depth > MaxRenderDepth)
+            {
+                AppendText(node.GetTextContent(), target, ctx, state);
+                return;
+            }
+
+            string tag = node.TagName;
+            RenderContext childCtx = ctx.Derive();
+
+            switch (tag)
+            {
+                case "br":
+                    target.Add(new LineBreak());
+                    state.LastWasSpace = true;
+                    state.HasContent = true;
+                    return;
+
+                case "wbr":
+                    return;
+
+                case "hr":
+                    target.Add(new LineBreak());
+                    state.LastWasSpace = true;
+                    return;
+
+                case "img":
+                    AddImage(node, target, ctx, state);
+                    return;
+
+                case "input":
+                    AddInput(node, target, ctx, state);
+                    return;
+
+                case "button":
+                    AddButtonElement(node, target, ctx, state);
+                    return;
+
+                case "select":
+                    AddSelect(node, target, ctx, state);
+                    return;
+
+                case "textarea":
+                    AddTextArea(node, target, ctx, state);
+                    return;
+            }
+
+            Span span;
+            switch (tag)
+            {
+                case "a":
+                    string href = node.GetAttribute("href");
+                    if (ctx.LinkHref == null && !string.IsNullOrWhiteSpace(href))
+                    {
+                        span = CreateHyperlink(href);
+                        childCtx.LinkHref = href;
+                    }
+                    else
+                    {
+                        span = new Span();
+                    }
+                    break;
+
+                case "b":
+                case "strong":
+                    span = new Bold();
+                    break;
+
+                case "i":
+                case "em":
+                case "cite":
+                case "var":
+                case "dfn":
+                    span = new Italic();
+                    break;
+
+                case "u":
+                case "ins":
+                    span = new Underline();
+                    break;
+
+                case "s":
+                case "strike":
+                case "del":
+                    span = new Span { TextDecorations = TextDecorations.Strikethrough };
+                    break;
+
+                case "code":
+                case "kbd":
+                case "samp":
+                case "tt":
+                    if (!ctx.Preformatted) childCtx.FontSize = ctx.FontSize * MonospaceScale;
+                    span = new Span { FontFamily = MonospaceFont, FontSize = childCtx.FontSize };
+                    break;
+
+                case "small":
+                    childCtx.FontSize = ctx.FontSize * 0.83;
+                    span = new Span { FontSize = childCtx.FontSize };
+                    break;
+
+                case "big":
+                    childCtx.FontSize = ctx.FontSize * 1.2;
+                    span = new Span { FontSize = childCtx.FontSize };
+                    break;
+
+                case "sub":
+                case "sup":
+                    childCtx.FontSize = ctx.FontSize * 0.75;
+                    span = new Span
+                    {
+                        FontSize = childCtx.FontSize,
+                        BaselineAlignment = tag == "sub" ? BaselineAlignment.Subscript : BaselineAlignment.Superscript
+                    };
+                    break;
+
+                case "mark":
+                    span = new Span { Background = Brushes.Yellow };
+                    break;
+
+                case "font":
+                    span = new Span();
+                    Brush fontColor = ParseCssColor(node.GetAttribute("color"));
+                    if (fontColor != null) span.Foreground = fontColor;
+                    FontFamily face = ParseFontFamily(node.GetAttribute("face"));
+                    if (face != null) span.FontFamily = face;
+                    break;
+
+                default:
+                    span = new Span();
+                    break;
+            }
+
+            ApplyTextStyles(span, GetStyles(node), childCtx);
+
+            string title = node.GetAttribute("title");
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                span.ToolTip = title;
+            }
+
+            bool isQuote = tag == "q";
+            if (isQuote)
+            {
+                span.Inlines.Add(new Run("“"));
+                state.HasContent = true;
+                state.LastWasSpace = false;
+            }
+
+            foreach (DomNode child in node.Children)
+            {
+                RenderInline(child, span.Inlines, childCtx, state);
+            }
+
+            if (isQuote)
+            {
+                span.Inlines.Add(new Run("”"));
+            }
+
+            if (span.Inlines.Count > 0)
+            {
+                target.Add(span);
+            }
+        }
+
+        // Collapses whitespace like a browser: runs of spaces/newlines become one space, and a space is dropped
+        // when the previous text already ended in one. &nbsp; (U+00A0) is kept.
+        private static void AppendText(string text, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+
+            if (ctx.Preformatted)
+            {
+                if (state.SkipLeadingNewline)
+                {
+                    state.SkipLeadingNewline = false;
+                    if (text.StartsWith("\n")) text = text.Substring(1);
+                }
+
+                string[] lines = text.Split('\n');
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (i > 0) target.Add(new LineBreak());
+                    if (lines[i].Length > 0) target.Add(new Run(TransformCase(lines[i].Replace("\t", "    "), ctx.TextTransform)));
+                }
+
+                if (text.Length > 0) state.HasContent = true;
+                state.LastWasSpace = false;
+                return;
+            }
+
+            state.SkipLeadingNewline = false;
+            var sb = new StringBuilder(text.Length);
+
+            foreach (char ch in text)
+            {
+                if (IsCollapsible(ch))
+                {
+                    if (!state.LastWasSpace)
+                    {
+                        sb.Append(' ');
+                        state.LastWasSpace = true;
+                    }
+                }
+                else
+                {
+                    char output = ch;
+                    if (ctx.TextTransform == "uppercase") output = char.ToUpperInvariant(ch);
+                    else if (ctx.TextTransform == "lowercase") output = char.ToLowerInvariant(ch);
+                    else if (ctx.TextTransform == "capitalize" && state.LastWasSpace) output = char.ToUpperInvariant(ch);
+
+                    sb.Append(output);
+                    state.LastWasSpace = false;
+                    state.HasContent = true;
+                }
+            }
+
+            if (sb.Length > 0)
+            {
+                target.Add(new Run(sb.ToString()));
+            }
+        }
+
+        private static void TrimTrailingWhitespace(InlineCollection inlines)
+        {
+            while (true)
+            {
+                Inline last = inlines.LastInline;
+                if (last == null) return;
+
+                if (last is Run run)
+                {
+                    string trimmed = run.Text.TrimEnd(' ');
+                    if (trimmed.Length == run.Text.Length) return;
+                    if (trimmed.Length == 0)
+                    {
+                        inlines.Remove(run);
+                        continue;
+                    }
+                    run.Text = trimmed;
+                    return;
+                }
+
+                if (last is Span span)
+                {
+                    TrimTrailingWhitespace(span.Inlines);
+                    if (span.Inlines.Count == 0)
+                    {
+                        inlines.Remove(span);
+                        continue;
+                    }
+                }
+
+                return;
+            }
+        }
+
+        private Hyperlink CreateHyperlink(string href)
+        {
+            string target = ResolveLinkTarget(href);
+            var link = new Hyperlink();
+            var onNavigate = _onNavigate; // local copy, so the handler doesn't keep the whole renderer alive
+
+            // NavigateUri is also read by MainWindow's middle-click "open in new tab" handler
+            if (Uri.TryCreate(target, UriKind.RelativeOrAbsolute, out Uri uri))
+            {
+                link.NavigateUri = uri;
+                link.RequestNavigate += (sender, args) =>
+                {
+                    args.Handled = true;
+                    onNavigate?.Invoke(target, null, "GET");
+                };
+            }
+            else
+            {
+                link.Click += (sender, args) => onNavigate?.Invoke(target, null, "GET");
+            }
+
+            return link;
+        }
+
+        #endregion
+
+        #region Images
+
+        private void AddImage(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            string src = PickImageSource(node);
+            string alt = node.GetAttribute("alt");
+            string resolved = string.IsNullOrWhiteSpace(src) ? null : ResolveUrl(src);
+
+            if (resolved == null)
+            {
+                if (!string.IsNullOrWhiteSpace(alt))
+                {
+                    target.Add(new Run(alt) { Foreground = Brushes.Gray, FontStyle = FontStyles.Italic });
+                    state.HasContent = true;
+                    state.LastWasSpace = false;
+                }
+                return;
+            }
+
+            Dictionary<string, string> styles = GetStyles(node);
+            double width = ParseCssLength(GetStyle(styles, "width"), BaseFontSize, allowPercent: false) ?? ParseAttributeNumber(node.GetAttribute("width"), 0, 0, 4000);
+            double height = ParseCssLength(GetStyle(styles, "height"), BaseFontSize, allowPercent: false) ?? ParseAttributeNumber(node.GetAttribute("height"), 0, 0, 4000);
+
+            var image = new System.Windows.Controls.Image
+            {
+                Stretch = Stretch.Uniform,
+                MaxWidth = Math.Max(16, ctx.AvailableWidth) // never wider than the block it sits in
+            };
+
+            if (width > 0) image.Width = width;
+            if (height > 0) image.Height = height;
+            if (!string.IsNullOrWhiteSpace(alt)) image.ToolTip = alt;
+
+            var container = new InlineUIContainer(image) { BaselineAlignment = BaselineAlignment.Bottom };
+            target.Add(container);
+            state.HasContent = true;
+            state.LastWasSpace = false;
+
+            _ = LoadImageAsync(image, container, resolved, alt, width > 0 || height > 0);
+        }
+
+        // Runs on the UI thread; the download and decode happen in the background, then the result is assigned here.
+        private async Task LoadImageAsync(System.Windows.Controls.Image image, InlineUIContainer container, string url, string alt, bool hasExplicitSize)
+        {
+            try
+            {
+                BitmapSource bitmap = await GetBitmapAsync(url);
+                if (bitmap == null) throw new NotSupportedException("Unsupported image format");
+
+                image.Source = bitmap;
+                if (!hasExplicitSize)
+                {
+                    image.Width = Math.Min(bitmap.PixelWidth, image.MaxWidth);
+                }
+            }
+            catch (OperationCanceledException) when (_cancellationToken.IsCancellationRequested)
+            {
+                // The tab left this page; nothing to show
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Image Error] '{url}': {ex.Message}");
+                if (!string.IsNullOrWhiteSpace(alt))
+                {
+                    container.Child = new TextBlock { Text = alt, Foreground = Brushes.Gray, FontStyle = FontStyles.Italic };
+                }
+            }
+        }
+
+        private Task<BitmapSource> GetBitmapAsync(string url)
+        {
+            if (!_imageCache.TryGetValue(url, out Task<BitmapSource> task))
+            {
+                task = DownloadAndDecodeAsync(url, _imageDecodeWidth, _cancellationToken);
+                _imageCache[url] = task;
+            }
+            return task;
+        }
+
+        private static async Task<BitmapSource> DownloadAndDecodeAsync(string url, int maxDecodeWidth, CancellationToken cancellationToken)
+        {
+            byte[] bytes;
+
+            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                bytes = DecodeDataUri(url);
+            }
+            else
+            {
+                // Throws OperationCanceledException once the tab has moved on, which frees the slot for the new page
+                await ImageDownloadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    bytes = await SharedHttp.Client.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    ImageDownloadGate.Release();
+                }
+            }
+
+            if (bytes == null || bytes.Length == 0 || LooksLikeSvg(bytes)) return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return await Task.Run(() => DecodeBitmap(bytes, maxDecodeWidth), cancellationToken).ConfigureAwait(false);
+        }
+
+        private static BitmapSource DecodeBitmap(byte[] bytes, int maxDecodeWidth)
+        {
+            // A 4000x3000 photo is ~48 MB decoded; scaled to the largest size it can be shown at, it's a fraction of that.
+            // Only shrink: DecodePixelWidth larger than the source would upscale it.
+            int sourceWidth = ReadPixelWidth(bytes);
+
+            var bitmap = new BitmapImage();
+            using (var stream = new MemoryStream(bytes))
+            {
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+                if (maxDecodeWidth > 0 && sourceWidth > maxDecodeWidth)
+                {
+                    bitmap.DecodePixelWidth = maxDecodeWidth; // height follows the aspect ratio
+                }
+                bitmap.StreamSource = stream;
+                bitmap.EndInit();
+            }
+            bitmap.Freeze(); // frozen so the UI thread can use a bitmap decoded on a worker thread
+            return bitmap;
+        }
+
+        // Reads only the image header (DelayCreation), not the pixels. Returns 0 if the format isn't recognised.
+        private static int ReadPixelWidth(byte[] bytes)
+        {
+            try
+            {
+                using (var stream = new MemoryStream(bytes))
+                {
+                    BitmapDecoder decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation | BitmapCreateOptions.IgnoreColorProfile, BitmapCacheOption.None);
+                    return decoder.Frames.Count > 0 ? decoder.Frames[0].PixelWidth : 0;
+                }
+            }
+            catch (Exception)
+            {
+                return 0;
+            }
+        }
+
+        private static byte[] DecodeDataUri(string uri)
+        {
+            int comma = uri.IndexOf(',');
+            if (comma < 0) return null;
+
+            string meta = uri.Substring(5, comma - 5);
+            string payload = uri.Substring(comma + 1);
+
+            try
+            {
+                return meta.IndexOf(";base64", StringComparison.OrdinalIgnoreCase) >= 0
+                    ? Convert.FromBase64String(Uri.UnescapeDataString(payload))
+                    : Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        private static bool LooksLikeSvg(byte[] bytes)
+        {
+            string head = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 256));
+            return head.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   head.TrimStart().StartsWith("<?xml", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Lazy-loading sites put a placeholder in src and the real image in data-src or srcset
+        private static string PickImageSource(DomNode node)
+        {
+            string src = node.GetAttribute("src").Trim();
+            string lazy = FirstNonEmpty(node.GetAttribute("data-src"), node.GetAttribute("data-lazy-src"), node.GetAttribute("data-original"));
+
+            if (!string.IsNullOrEmpty(lazy) && (src.Length == 0 || src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)))
+            {
+                return lazy;
+            }
+
+            if (src.Length > 0) return src;
+
+            string srcset = FirstNonEmpty(node.GetAttribute("srcset"), node.GetAttribute("data-srcset"));
+            if (!string.IsNullOrEmpty(srcset))
+            {
+                string first = srcset.Split(',')[0].Trim();
+                int space = first.IndexOf(' ');
+                return space > 0 ? first.Substring(0, space) : first;
+            }
+
+            return string.Empty;
+        }
+
+        #endregion
+
+        #region Forms
+
+        private sealed class FormContext
+        {
+            public string Action = string.Empty;
+            public string Method = "get";
+            public string GroupPrefix = string.Empty;
+            public readonly List<(string Name, Func<string> GetValue)> Fields = new List<(string, Func<string>)>();
+
+            public void AddField(string name, Func<string> getValue)
+            {
+                if (!string.IsNullOrEmpty(name)) Fields.Add((name, getValue));
+            }
+        }
+
+        private FormContext CreateFormContext(DomNode formNode)
+        {
+            var form = new FormContext
+            {
+                Action = formNode.GetAttribute("action"),
+                Method = formNode.GetAttribute("method").Trim().ToLowerInvariant() == "post" ? "post" : "get",
+                GroupPrefix = "homenet-form-" + (++_formCounter)
+            };
+
+            // Hidden inputs are submitted even when they sit inside invisible containers, so register them up front
+            foreach (DomNode input in formNode.Descendants())
+            {
+                if (input.Is("input") && input.GetAttribute("type").Equals("hidden", StringComparison.OrdinalIgnoreCase))
+                {
+                    string value = input.GetAttribute("value");
+                    form.AddField(input.GetAttribute("name"), () => value);
+                }
+            }
+
+            return form;
+        }
+
+        private void AddInput(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            string type = node.GetAttribute("type").Trim().ToLowerInvariant();
+            if (type.Length == 0) type = "text";
+            if (type == "hidden") return; // registered by CreateFormContext
+
+            string name = node.GetAttribute("name");
+            string value = node.GetAttribute("value");
+            FormContext form = ctx.Form;
+            FrameworkElement control;
+
+            switch (type)
+            {
+                case "checkbox":
+                case "radio":
+                    ToggleButton toggle = type == "checkbox"
+                        ? new CheckBox()
+                        : new RadioButton { GroupName = (form?.GroupPrefix ?? "homenet-noform") + ":" + name };
+                    toggle.IsChecked = node.HasAttribute("checked");
+                    toggle.VerticalAlignment = VerticalAlignment.Center;
+                    toggle.Margin = new Thickness(2, 0, 4, 0);
+                    string submitted = string.IsNullOrEmpty(value) ? "on" : value;
+                    form?.AddField(name, () => toggle.IsChecked == true ? submitted : null);
+                    control = toggle;
+                    break;
+
+                case "submit":
+                case "image":
+                case "button":
+                case "reset":
+                    string label = !string.IsNullOrEmpty(value) ? value
+                                 : type == "reset" ? "Reset"
+                                 : type == "button" ? "Button"
+                                 : FirstNonEmpty(node.GetAttribute("alt"), "Submit");
+                    var button = new Button
+                    {
+                        Content = label,
+                        Padding = new Thickness(10, 2, 10, 2),
+                        Margin = new Thickness(2, 1, 2, 1)
+                    };
+                    if (type == "submit" || type == "image")
+                    {
+                        button.Click += (s, e) => SubmitForm(form, name, value);
+                    }
+                    control = button;
+                    break;
+
+                case "password":
+                    var passwordBox = new PasswordBox
+                    {
+                        Width = GetInputWidth(node),
+                        MinHeight = 24,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Padding = new Thickness(4, 1, 4, 1),
+                        Margin = new Thickness(2, 1, 2, 1)
+                    };
+                    form?.AddField(name, () => passwordBox.Password);
+                    passwordBox.KeyDown += (s, e) =>
+                    {
+                        if (e.Key == Key.Enter)
+                        {
+                            e.Handled = true;
+                            SubmitForm(form, null, null);
+                        }
+                    };
+                    control = passwordBox;
+                    break;
+
+                case "file":
+                    control = new Button { Content = "Choose file (not supported)", IsEnabled = false, Margin = new Thickness(2, 1, 2, 1) };
+                    break;
+
+                default:
+                    // text, search, email, url, tel, number, date, ... all become a TextBox
+                    var textBox = new TextBox
+                    {
+                        Text = value,
+                        Width = GetInputWidth(node),
+                        MinHeight = 24,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Padding = new Thickness(4, 1, 4, 1),
+                        Margin = new Thickness(2, 1, 2, 1)
+                    };
+                    string placeholder = node.GetAttribute("placeholder");
+                    if (!string.IsNullOrEmpty(placeholder)) textBox.ToolTip = placeholder;
+                    form?.AddField(name, () => textBox.Text);
+                    textBox.KeyDown += (s, e) =>
+                    {
+                        if (e.Key == Key.Enter)
+                        {
+                            e.Handled = true;
+                            SubmitForm(form, null, null);
+                        }
+                    };
+                    control = textBox;
+                    break;
+            }
+
+            if (node.HasAttribute("disabled")) control.IsEnabled = false;
+            AddControl(control, target, state);
+        }
+
+        private void AddButtonElement(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            string type = node.GetAttribute("type").Trim().ToLowerInvariant();
+            if (type.Length == 0) type = "submit";
+
+            string name = node.GetAttribute("name");
+            string value = node.GetAttribute("value");
+            string label = CollapseWhitespace(node.GetTextContent()).Trim();
+            if (label.Length == 0) label = FirstNonEmpty(node.GetAttribute("aria-label"), node.GetAttribute("title"), value, "Button");
+
+            var button = new Button
+            {
+                Content = label,
+                Padding = new Thickness(10, 2, 10, 2),
+                Margin = new Thickness(2, 1, 2, 1)
+            };
+
+            if (type == "submit")
+            {
+                FormContext form = ctx.Form;
+                button.Click += (s, e) => SubmitForm(form, name, value);
+            }
+
+            if (node.HasAttribute("disabled")) button.IsEnabled = false;
+            AddControl(button, target, state);
+        }
+
+        private void AddSelect(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            var combo = new ComboBox { Margin = new Thickness(2, 1, 2, 1) };
+            int selectedIndex = -1;
+
+            foreach (DomNode option in node.Descendants())
+            {
+                if (!option.Is("option")) continue;
+
+                string text = CollapseWhitespace(option.GetTextContent()).Trim();
+                var item = new ComboBoxItem
+                {
+                    Content = text,
+                    Tag = option.HasAttribute("value") ? option.GetAttribute("value") : text,
+                    IsEnabled = !option.HasAttribute("disabled")
+                };
+
+                if (option.HasAttribute("selected")) selectedIndex = combo.Items.Count;
+                combo.Items.Add(item);
+            }
+
+            combo.SelectedIndex = selectedIndex >= 0 ? selectedIndex : (combo.Items.Count > 0 ? 0 : -1);
+            ctx.Form?.AddField(node.GetAttribute("name"), () => (combo.SelectedItem as ComboBoxItem)?.Tag as string);
+
+            if (node.HasAttribute("disabled")) combo.IsEnabled = false;
+            AddControl(combo, target, state);
+        }
+
+        private void AddTextArea(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            string text = node.GetTextContent();
+            if (text.StartsWith("\n")) text = text.Substring(1);
+
+            int cols = (int)ParseAttributeNumber(node.GetAttribute("cols"), 20, 1, 500);
+            int rows = (int)ParseAttributeNumber(node.GetAttribute("rows"), 2, 1, 200);
+            double charWidth = MeasureText("0", ControlFontSize, false);
+
+            var box = new TextBox
+            {
+                Text = text,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Width = Math.Min(cols * charWidth + 16, ctx.AvailableWidth),
+                Height = rows * ControlFontSize * 1.25 + 10,
+                Margin = new Thickness(2, 1, 2, 1)
+            };
+
+            ctx.Form?.AddField(node.GetAttribute("name"), () => box.Text);
+            if (node.HasAttribute("disabled")) box.IsEnabled = false;
+            AddControl(box, target, state);
+        }
+
+        private static void AddControl(UIElement control, InlineCollection target, InlineState state)
+        {
+            target.Add(new InlineUIContainer(control) { BaselineAlignment = BaselineAlignment.Center });
+            state.HasContent = true;
+            state.LastWasSpace = false;
+        }
+
+        // Browsers size text inputs by their "size" attribute (default 20 characters) unless CSS sets a width
+        private const double ControlFontSize = BaseFontSize * 13.333 / 16.0;
+
+        private double GetInputWidth(DomNode node)
+        {
+            string cssWidth = GetStyle(GetStyles(node), "width");
+            double? width = ParseWidthSpec(cssWidth, _viewportWidth);
+            if (width.HasValue && width.Value > 0) return width.Value;
+
+            int size = int.TryParse(node.GetAttribute("size"), out int parsed) && parsed > 0 ? parsed : 20;
+            return size * MeasureText("0", ControlFontSize, false) + 12;
+        }
+
+        private void SubmitForm(FormContext form, string submitterName, string submitterValue)
+        {
+            if (form == null) return;
+
+            var pairs = new List<KeyValuePair<string, string>>();
+            foreach (var field in form.Fields)
+            {
+                string value = field.GetValue();
+                if (value != null) pairs.Add(new KeyValuePair<string, string>(field.Name, value));
+            }
+
+            if (!string.IsNullOrEmpty(submitterName))
+            {
+                pairs.Add(new KeyValuePair<string, string>(submitterName, submitterValue ?? string.Empty));
+            }
+
+            string actionUrl = string.IsNullOrWhiteSpace(form.Action) ? _basePageUrl : (ResolveUrl(form.Action) ?? _basePageUrl);
+            if (string.IsNullOrEmpty(actionUrl)) return;
+
+            if (form.Method == "post")
+            {
+                // HomeNetEngine takes a dictionary, so for repeated names the last value wins
+                var data = new Dictionary<string, string>();
+                foreach (var pair in pairs) data[pair.Key] = pair.Value;
+                _onNavigate?.Invoke(actionUrl, data, "POST");
+                return;
+            }
+
+            // A GET form replaces the action URL's query string (HTML spec)
+            int cut = actionUrl.IndexOfAny(new[] { '?', '#' });
+            string baseAction = cut >= 0 ? actionUrl.Substring(0, cut) : actionUrl;
+            string query = string.Join("&", pairs.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
+            _onNavigate?.Invoke(query.Length > 0 ? baseAction + "?" + query : baseAction, null, "GET");
+        }
+
+        #endregion
+
+        #region Layout helpers
+
+        private bool ShouldSkip(DomNode node)
+        {
+            if (!node.IsElement) return false;
+            if (SkippedTags.Contains(node.TagName)) return true;
+            if (node.HasAttribute("hidden")) return true;
+            if (node.TagName == "dialog" && !node.HasAttribute("open")) return true;
+            if (node.TagName == "input" && node.GetAttribute("type").Equals("hidden", StringComparison.OrdinalIgnoreCase)) return true;
+
+            Dictionary<string, string> styles = GetStyles(node);
+            if (styles.Count == 0) return false;
+
+            string display = GetStyle(styles, "display");
+            if (display != null && display.Equals("none", StringComparison.OrdinalIgnoreCase)) return true;
+
+            string visibility = GetStyle(styles, "visibility");
+            if (visibility != null && visibility.Equals("hidden", StringComparison.OrdinalIgnoreCase)) return true;
+
+            if (GetStyle(styles, "opacity") == "0") return true;
+
+            return IsVisuallyHidden(styles);
+        }
+
+        // "Screen reader only" helpers (.sr-only, .visually-hidden, .screen-reader-text): positioned off-screen or clipped to 1px
+        private static bool IsVisuallyHidden(Dictionary<string, string> styles)
+        {
+            string position = GetStyle(styles, "position");
+            if (position != "absolute" && position != "fixed") return false;
+
+            double? left = ParseCssLength(GetStyle(styles, "left"), BaseFontSize, allowPercent: false);
+            double? top = ParseCssLength(GetStyle(styles, "top"), BaseFontSize, allowPercent: false);
+            if ((left.HasValue && left.Value <= -500) || (top.HasValue && top.Value <= -500)) return true;
+
+            double? width = ParseCssLength(GetStyle(styles, "width"), BaseFontSize, allowPercent: false);
+            double? height = ParseCssLength(GetStyle(styles, "height"), BaseFontSize, allowPercent: false);
+            if (width.HasValue && height.HasValue && width.Value <= 1 && height.Value <= 1) return true;
+
+            string clip = GetStyle(styles, "clip");
+            if (clip != null && (clip.StartsWith("rect(0") || clip.StartsWith("rect(1px"))) return true;
+
+            string clipPath = GetStyle(styles, "clip-path");
+            return clipPath != null && clipPath.Replace(" ", "").StartsWith("inset(50%");
+        }
+
+        private bool IsBlockLevel(DomNode node)
+        {
+            if (!node.IsElement || AtomicInlineTags.Contains(node.TagName)) return false;
+            if (BlockTags.Contains(node.TagName)) return true;
+
+            string display = GetStyle(GetStyles(node), "display");
+            if (display != null && BlockDisplayValues.Contains(display.ToLowerInvariant())) return true;
+
+            // An inline element wrapping blocks (e.g. <a><div>..</div></a>) has to be laid out as a block
+            return HasBlockDescendant(node);
+        }
+
+        private bool HasBlockDescendant(DomNode node)
+        {
+            if (_blockDescendantCache.TryGetValue(node, out bool cached)) return cached;
+
+            bool result = false;
+            foreach (DomNode child in node.Children)
+            {
+                if (child.IsElement && !ShouldSkip(child) && IsBlockLevel(child))
+                {
+                    result = true;
+                    break;
+                }
+            }
+
+            _blockDescendantCache[node] = result;
+            return result;
+        }
+
+        #endregion
+
+        #region CSS helpers
+
+        private Dictionary<string, string> GetStyles(DomNode node)
+        {
+            if (!node.IsElement) return EmptyStyles;
+            if (_styleCache.TryGetValue(node, out var cached)) return cached;
+
+            string inlineStyle = node.GetAttribute("style");
+            Dictionary<string, string> inline = string.IsNullOrWhiteSpace(inlineStyle) ? null : CssParser.ParseInlineDeclarations(inlineStyle);
+
+            if (_css == null) return inline ?? EmptyStyles; // only after ReleaseRenderState; nothing calls this then today
+
+            Dictionary<string, string> resolved = _css.Resolve(node, inline) ?? EmptyStyles;
+
+            // Cache before resolving var() so a self-referencing custom property can't recurse forever
+            _styleCache[node] = resolved;
+            if (resolved.Count > 0) ResolveCustomProperties(node, resolved);
+            return resolved;
+        }
+
+        // Replaces var(--name, fallback) with the custom property's value from this element or its nearest ancestor
+        private void ResolveCustomProperties(DomNode node, Dictionary<string, string> styles)
+        {
+            List<string> keys = null;
+            foreach (var pair in styles)
+            {
+                if (pair.Value.IndexOf("var(", StringComparison.Ordinal) >= 0)
+                {
+                    (keys ??= new List<string>()).Add(pair.Key);
+                }
+            }
+            if (keys == null) return;
+
+            foreach (string key in keys)
+            {
+                styles[key] = SubstituteVariables(styles[key], node, styles, 0);
+            }
+        }
+
+        private string SubstituteVariables(string value, DomNode node, Dictionary<string, string> ownStyles, int depth)
+        {
+            if (depth > 8) return value;
+
+            int searchFrom = 0;
+            while (true)
+            {
+                int start = value.IndexOf("var(", searchFrom, StringComparison.Ordinal);
+                if (start < 0) return value;
+
+                int parens = 0;
+                int end = -1;
+                for (int i = start + 3; i < value.Length; i++)
+                {
+                    if (value[i] == '(') parens++;
+                    else if (value[i] == ')' && --parens == 0) { end = i; break; }
+                }
+                if (end < 0) return value;
+
+                string inner = value.Substring(start + 4, end - start - 4);
+                int comma = inner.IndexOf(',');
+                string name = (comma < 0 ? inner : inner.Substring(0, comma)).Trim();
+                string fallback = comma < 0 ? null : inner.Substring(comma + 1).Trim();
+
+                string replacement = LookupCustomProperty(node, name, ownStyles) ?? fallback ?? string.Empty;
+                if (replacement.IndexOf("var(", StringComparison.Ordinal) >= 0)
+                {
+                    replacement = SubstituteVariables(replacement, node, ownStyles, depth + 1);
+                }
+
+                value = value.Substring(0, start) + replacement + value.Substring(end + 1);
+                searchFrom = start + replacement.Length;
+            }
+        }
+
+        // Custom properties inherit, so walk up the tree
+        private string LookupCustomProperty(DomNode node, string name, Dictionary<string, string> ownStyles)
+        {
+            if (ownStyles.TryGetValue(name, out string own)) return own;
+
+            for (DomNode ancestor = node.Parent; ancestor != null && ancestor.IsElement; ancestor = ancestor.Parent)
+            {
+                if (GetStyles(ancestor).TryGetValue(name, out string inherited)) return inherited;
+            }
+            return null;
+        }
+
+        private static string GetStyle(Dictionary<string, string> styles, string property)
+        {
+            if (styles == null || !styles.TryGetValue(property, out string value) || value == null) return null;
+
+            int important = value.IndexOf("!important", StringComparison.OrdinalIgnoreCase);
+            if (important >= 0) value = value.Substring(0, important);
+
+            value = value.Trim();
+            return value.Length == 0 ? null : value;
+        }
+
+        // Applies the CSS properties HomeNet understands so far. Returns true if anything was set.
+        private static bool ApplyTextStyles(TextElement element, Dictionary<string, string> styles, RenderContext ctx)
+        {
+            if (styles == null || styles.Count == 0) return false;
+            bool applied = false;
+
+            Brush foreground = ParseCssColor(GetStyle(styles, "color"));
+            if (foreground != null)
+            {
+                element.Foreground = foreground;
+                applied = true;
+            }
+
+            Brush background = ParseBackground(styles);
+            if (background != null)
+            {
+                element.Background = background;
+                applied = true;
+            }
+
+            string weight = GetStyle(styles, "font-weight");
+            if (weight != null)
+            {
+                weight = weight.ToLowerInvariant();
+                if (weight == "bold" || weight == "bolder" || (int.TryParse(weight, out int w) && w >= 600))
+                {
+                    element.FontWeight = FontWeights.Bold;
+                    applied = true;
+                }
+                else if (weight == "normal" || weight == "lighter" || (int.TryParse(weight, out int n) && n < 600))
+                {
+                    element.FontWeight = FontWeights.Normal;
+                    applied = true;
+                }
+            }
+
+            string fontStyle = GetStyle(styles, "font-style");
+            if (fontStyle != null)
+            {
+                fontStyle = fontStyle.ToLowerInvariant();
+                if (fontStyle == "italic" || fontStyle == "oblique")
+                {
+                    element.FontStyle = FontStyles.Italic;
+                    applied = true;
+                }
+                else if (fontStyle == "normal")
+                {
+                    element.FontStyle = FontStyles.Normal;
+                    applied = true;
+                }
+            }
+
+            string whiteSpace = GetStyle(styles, "white-space");
+            if (whiteSpace != null)
+            {
+                switch (whiteSpace.ToLowerInvariant())
+                {
+                    case "pre":
+                    case "pre-wrap":
+                    case "break-spaces":
+                        ctx.Preformatted = true;
+                        break;
+                    case "normal":
+                    case "nowrap":
+                    case "pre-line":
+                        ctx.Preformatted = false;
+                        break;
+                }
+            }
+
+            string textTransform = GetStyle(styles, "text-transform");
+            if (textTransform != null)
+            {
+                textTransform = textTransform.ToLowerInvariant();
+                ctx.TextTransform = textTransform == "uppercase" || textTransform == "lowercase" || textTransform == "capitalize" ? textTransform : null;
+            }
+
+            double? size = ParseFontSize(GetStyle(styles, "font-size"), ctx.FontSize);
+            if (size.HasValue)
+            {
+                element.FontSize = size.Value;
+                ctx.FontSize = size.Value;
+                applied = true;
+            }
+
+            FontFamily family = ParseFontFamily(GetStyle(styles, "font-family"));
+            if (family != null)
+            {
+                element.FontFamily = family;
+                applied = true;
+            }
+
+            string decoration = GetStyle(styles, "text-decoration") ?? GetStyle(styles, "text-decoration-line");
+            if (decoration != null)
+            {
+                TextDecorationCollection decorations = null;
+                decoration = decoration.ToLowerInvariant();
+                if (decoration.Contains("underline")) decorations = TextDecorations.Underline;
+                else if (decoration.Contains("line-through")) decorations = TextDecorations.Strikethrough;
+                else if (decoration.Contains("none")) decorations = new TextDecorationCollection();
+
+                if (decorations != null)
+                {
+                    if (element is Inline inline)
+                    {
+                        inline.TextDecorations = decorations;
+                        applied = true;
+                    }
+                    else if (element is Paragraph paragraph)
+                    {
+                        paragraph.TextDecorations = decorations;
+                        applied = true;
+                    }
+                }
+            }
+
+            return applied;
+        }
+
+        private static Brush ParseBackground(Dictionary<string, string> styles)
+        {
+            Brush brush = ParseCssColor(GetStyle(styles, "background-color"));
+            if (brush != null) return brush;
+
+            // The "background" shorthand: take the first token that is a colour
+            string shorthand = GetStyle(styles, "background");
+            if (shorthand == null) return null;
+
+            foreach (Match token in ColorTokenRegex.Matches(shorthand.ToLowerInvariant()))
+            {
+                if (token.Value == "url") break;
+                brush = ParseCssColor(token.Value);
+                if (brush != null) return brush;
+            }
+            return null;
+        }
+
+        private static Brush ParseCssColor(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            value = value.Trim().ToLowerInvariant();
+
+            switch (value)
+            {
+                case "transparent":
+                case "inherit":
+                case "initial":
+                case "unset":
+                case "revert":
+                case "currentcolor":
+                case "none":
+                    return null;
+            }
+            if (value.StartsWith("var(")) return null;
+
+            lock (ColorCache)
+            {
+                if (ColorCache.TryGetValue(value, out Brush cached)) return cached;
+            }
+
+            Brush brush = null;
+            Color? color = TryParseColor(value);
+            if (color.HasValue && color.Value.A > 0)
+            {
+                brush = Freeze(new SolidColorBrush(color.Value));
+            }
+
+            lock (ColorCache)
+            {
+                ColorCache[value] = brush;
+            }
+            return brush;
+        }
+
+        private static Color? TryParseColor(string value)
+        {
+            if (value.StartsWith("#"))
+            {
+                string hex = value.Substring(1);
+                if (hex.Length == 3 || hex.Length == 4)
+                {
+                    var expanded = new StringBuilder();
+                    foreach (char c in hex) expanded.Append(c).Append(c);
+                    hex = expanded.ToString();
+                }
+                if (hex.Length == 6) hex += "ff";
+                if (hex.Length != 8) return null;
+
+                // CSS is #RRGGBBAA (WPF's own converter would read it as #AARRGGBB)
+                if (!uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint rgba)) return null;
+                return Color.FromArgb((byte)(rgba & 0xFF), (byte)(rgba >> 24), (byte)(rgba >> 16), (byte)(rgba >> 8));
+            }
+
+            if (value.StartsWith("rgb") || value.StartsWith("hsl"))
+            {
+                int open = value.IndexOf('(');
+                int close = value.LastIndexOf(')');
+                if (open < 0 || close < open) return null;
+
+                string[] parts = value.Substring(open + 1, close - open - 1)
+                    .Split(new[] { ',', ' ', '/' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 3) return null;
+
+                byte alpha = parts.Length >= 4 ? ParseAlpha(parts[3]) : (byte)255;
+
+                if (value.StartsWith("rgb"))
+                {
+                    return Color.FromArgb(alpha, ParseChannel(parts[0]), ParseChannel(parts[1]), ParseChannel(parts[2]));
+                }
+
+                double h = ParseNumber(parts[0].Replace("deg", "")) ?? 0;
+                double s = (ParseNumber(parts[1].TrimEnd('%')) ?? 0) / 100.0;
+                double l = (ParseNumber(parts[2].TrimEnd('%')) ?? 0) / 100.0;
+                return HslToColor(h, s, l, alpha);
+            }
+
+            try
+            {
+                object converted = ColorConverter.ConvertFromString(value);
+                if (converted is Color named) return named;
+            }
+            catch (Exception)
+            {
+                // Not a colour WPF knows
+            }
+
+            return null;
+        }
+
+        private static byte ParseChannel(string part)
+        {
+            bool percent = part.EndsWith("%");
+            double v = ParseNumber(part.TrimEnd('%')) ?? 0;
+            if (percent) v = v * 255 / 100;
+            return (byte)Math.Max(0, Math.Min(255, Math.Round(v)));
+        }
+
+        private static byte ParseAlpha(string part)
+        {
+            bool percent = part.EndsWith("%");
+            double v = ParseNumber(part.TrimEnd('%')) ?? 1;
+            if (percent) v /= 100;
+            return (byte)Math.Max(0, Math.Min(255, Math.Round(v * 255)));
+        }
+
+        private static Color HslToColor(double h, double s, double l, byte alpha)
+        {
+            h = ((h % 360) + 360) % 360 / 360.0;
+            double r, g, b;
+
+            if (s <= 0)
+            {
+                r = g = b = l;
+            }
+            else
+            {
+                double q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+                double p = 2 * l - q;
+                r = HueToRgb(p, q, h + 1.0 / 3);
+                g = HueToRgb(p, q, h);
+                b = HueToRgb(p, q, h - 1.0 / 3);
+            }
+
+            return Color.FromArgb(alpha, (byte)Math.Round(r * 255), (byte)Math.Round(g * 255), (byte)Math.Round(b * 255));
+        }
+
+        private static double HueToRgb(double p, double q, double t)
+        {
+            if (t < 0) t += 1;
+            if (t > 1) t -= 1;
+            if (t < 1.0 / 6) return p + (q - p) * 6 * t;
+            if (t < 1.0 / 2) return q;
+            if (t < 2.0 / 3) return p + (q - p) * (2.0 / 3 - t) * 6;
+            return p;
+        }
+
+        private static double? ParseFontSize(string value, double parentSize)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            value = value.Trim().ToLowerInvariant();
+
+            double? size;
+            switch (value)
+            {
+                case "xx-small": size = 9; break;
+                case "x-small": size = 10; break;
+                case "small": size = 13; break;
+                case "medium": size = 16; break;
+                case "large": size = 18; break;
+                case "x-large": size = 24; break;
+                case "xx-large": size = 32; break;
+                case "xxx-large": size = 48; break;
+                case "smaller": size = parentSize * 0.83; break;
+                case "larger": size = parentSize * 1.2; break;
+                default: size = ParseCssLength(value, parentSize, allowPercent: true); break;
+            }
+
+            if (!size.HasValue || size.Value <= 0) return null;
+            return Math.Max(6, Math.Min(96, size.Value));
+        }
+
+        // px, pt, em, rem, % and unitless numbers. calc(), var(), vw etc. return null.
+        private static double? ParseCssLength(string value, double emBase, bool allowPercent)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+
+            Match match = CssLengthRegex.Match(value.Trim().ToLowerInvariant());
+            if (!match.Success) return null;
+
+            double? number = ParseNumber(match.Groups[1].Value);
+            if (!number.HasValue) return null;
+
+            switch (match.Groups[2].Value)
+            {
+                case "pt": return number.Value * 96.0 / 72.0;
+                case "em": return number.Value * emBase;
+                case "rem": return number.Value * BaseFontSize;
+                case "%": return allowPercent ? number.Value * emBase / 100.0 : (double?)null;
+                default: return number.Value;
+            }
+        }
+
+        private static FontFamily ParseFontFamily(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.StartsWith("var(")) return null;
+
+            var names = new List<string>();
+            foreach (string raw in value.Split(','))
+            {
+                string name = raw.Trim().Trim('"', '\'').Trim();
+                if (name.Length == 0) continue;
+
+                switch (name.ToLowerInvariant())
+                {
+                    case "sans-serif":
+                    case "system-ui":
+                    case "-apple-system":
+                    case "blinkmacsystemfont":
+                    case "ui-sans-serif":
+                        name = SystemFonts.MessageFontFamily.Source; // the system UI font
+                        break;
+                    case "serif":
+                    case "ui-serif":
+                        name = "Times New Roman";
+                        break;
+                    case "monospace":
+                    case "ui-monospace":
+                        name = "Consolas";
+                        break;
+                    case "cursive":
+                        name = "Comic Sans MS";
+                        break;
+                    case "inherit":
+                    case "initial":
+                    case "unset":
+                        return null;
+                }
+
+                if (!names.Contains(name)) names.Add(name);
+            }
+
+            if (names.Count == 0) return null;
+
+            try
+            {
+                return new FontFamily(string.Join(", ", names));
+            }
+            catch (ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        private static TextAlignment? ParseTextAlign(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+
+            switch (value.Trim().ToLowerInvariant())
+            {
+                case "center":
+                case "middle":
+                case "-webkit-center":
+                    return TextAlignment.Center;
+                case "right":
+                case "end":
+                    return TextAlignment.Right;
+                case "left":
+                case "start":
+                    return TextAlignment.Left;
+                case "justify":
+                    return TextAlignment.Justify;
+                default:
+                    return null;
+            }
+        }
+
+        private static TextMarkerStyle? ParseListStyle(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+
+            foreach (string token in value.ToLowerInvariant().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                switch (token)
+                {
+                    case "none": return TextMarkerStyle.None;
+                    case "disc": return TextMarkerStyle.Disc;
+                    case "circle": return TextMarkerStyle.Circle;
+                    case "square": return TextMarkerStyle.Square;
+                    case "decimal":
+                    case "decimal-leading-zero": return TextMarkerStyle.Decimal;
+                    case "lower-alpha":
+                    case "lower-latin": return TextMarkerStyle.LowerLatin;
+                    case "upper-alpha":
+                    case "upper-latin": return TextMarkerStyle.UpperLatin;
+                    case "lower-roman": return TextMarkerStyle.LowerRoman;
+                    case "upper-roman": return TextMarkerStyle.UpperRoman;
+                }
+            }
+            return null;
+        }
+
+        private static TextMarkerStyle GetOrderedMarker(string type)
+        {
+            switch (type)
+            {
+                case "a": return TextMarkerStyle.LowerLatin;
+                case "A": return TextMarkerStyle.UpperLatin;
+                case "i": return TextMarkerStyle.LowerRoman;
+                case "I": return TextMarkerStyle.UpperRoman;
+                default: return TextMarkerStyle.Decimal;
+            }
+        }
+
+        #endregion
+
+        #region General helpers
+
+        private string ResolveLinkTarget(string href)
+        {
+            href = href.Trim();
+
+            // Fragments and javascript: links are passed through untouched; MainWindow ignores them
+            if (href.StartsWith("#") || href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+            {
+                return href;
+            }
+
+            return ResolveUrl(href) ?? href;
+        }
+
+        // Resolves a URL from the page against the page's base URL. Returns null if it can't be made absolute.
+        private string ResolveUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return null;
+            url = url.Trim();
+
+            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return url;
+
+            Uri.TryCreate(_basePageUrl, UriKind.Absolute, out Uri baseUri);
+
+            if (url.StartsWith("//"))
+            {
+                url = (baseUri?.Scheme ?? "https") + ":" + url;
+            }
+
+            if (Uri.TryCreate(url, UriKind.Absolute, out Uri absolute) && absolute.Scheme != Uri.UriSchemeFile)
+            {
+                return absolute.AbsoluteUri;
+            }
+
+            if (baseUri != null && Uri.TryCreate(baseUri, url, out Uri combined))
+            {
+                return combined.AbsoluteUri;
+            }
+
+            return null;
+        }
+
+        private static int ParseSpan(string value)
+        {
+            return int.TryParse(value, out int span) ? Math.Max(1, Math.Min(span, 100)) : 1;
+        }
+
+        private static double ParseAttributeNumber(string value, double fallback, double min, double max)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return fallback;
+            value = value.Trim();
+            if (value.EndsWith("px", StringComparison.OrdinalIgnoreCase)) value = value.Substring(0, value.Length - 2);
+            if (value.EndsWith("%")) return fallback;
+
+            double? number = ParseNumber(value);
+            return number.HasValue ? Math.Max(min, Math.Min(max, number.Value)) : fallback;
+        }
+
+        private static double? ParseNumber(string value)
+        {
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double number) ? number : (double?)null;
+        }
+
+        private static string FirstNonEmpty(params string[] values)
+        {
+            foreach (string value in values)
+            {
+                if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+            }
+            return string.Empty;
+        }
+
+        private static bool IsCollapsible(char c) => c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == '\f';
+
+        private static bool IsCollapsibleWhitespace(string text)
+        {
+            foreach (char c in text)
+            {
+                if (!IsCollapsible(c)) return false;
+            }
+            return true;
+        }
+
+        private static string CollapseWhitespace(string text)
+        {
+            var sb = new StringBuilder(text.Length);
+            bool lastWasSpace = false;
+            foreach (char c in text)
+            {
+                if (IsCollapsible(c))
+                {
+                    if (!lastWasSpace) sb.Append(' ');
+                    lastWasSpace = true;
+                }
+                else
+                {
+                    sb.Append(c);
+                    lastWasSpace = false;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static Brush Freeze(Brush brush)
+        {
+            brush.Freeze();
+            return brush;
+        }
+
+        #endregion
+
+        private sealed class RenderContext
+        {
+            public double FontSize = BaseFontSize;
+            public double AvailableWidth = FallbackViewportWidth; // content width of the containing block, in DIPs
+            public bool Preformatted;
+            public string LinkHref;
+            public FormContext Form;
+            public int Depth;
+            public int ListDepth;
+            public string TextTransform; // uppercase, lowercase, capitalize or null
+
+            public RenderContext Derive()
+            {
+                var copy = (RenderContext)MemberwiseClone();
+                copy.Depth++;
+                return copy;
+            }
+        }
+
+        private sealed class InlineState
+        {
+            public bool LastWasSpace = true;
+            public bool HasContent;
+            public bool SkipLeadingNewline;
+        }
+    }
+}
