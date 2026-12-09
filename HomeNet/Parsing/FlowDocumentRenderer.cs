@@ -173,6 +173,15 @@ namespace HomeNet.Parsing
             rootCtx.FontSize = bodyFontSize;
             flowDoc.FontSize = bodyFontSize;
 
+            // line-height set on body/html applies to the whole page (WPF inherits LineHeight through the blocks)
+            string pageLineHeight = GetStyle(bodyStyles, "line-height") ?? GetStyle(htmlStyles, "line-height");
+            if (pageLineHeight != null && !pageLineHeight.Trim().Equals("normal", StringComparison.OrdinalIgnoreCase))
+            {
+                double? factor = ParseNumber(pageLineHeight.Trim());
+                double? lineHeight = factor.HasValue ? factor.Value * bodyFontSize : ParseCssLength(pageLineHeight, bodyFontSize, allowPercent: true);
+                if (lineHeight.HasValue && lineHeight.Value >= 1) flowDoc.LineHeight = Math.Min(lineHeight.Value, 500);
+            }
+
             FontFamily family = ParseFontFamily(GetStyle(bodyStyles, "font-family") ?? GetStyle(htmlStyles, "font-family"));
             if (family != null) flowDoc.FontFamily = family;
 
@@ -182,9 +191,9 @@ namespace HomeNet.Parsing
 
             // The page edge is the body's margin (8px in every browser's default stylesheet) plus its padding
             Thickness bodyMargin = new Thickness(8);
-            ReadSides(bodyStyles, "margin-", rootCtx.FontSize, ref bodyMargin);
+            ReadSides(bodyStyles, "margin-", rootCtx.FontSize, ref bodyMargin, _viewportWidth);
             Thickness bodyPadding = new Thickness(0);
-            ReadSides(bodyStyles, "padding-", rootCtx.FontSize, ref bodyPadding);
+            ReadSides(bodyStyles, "padding-", rootCtx.FontSize, ref bodyPadding, _viewportWidth);
             flowDoc.PagePadding = new Thickness(
                 bodyMargin.Left + bodyPadding.Left, bodyMargin.Top + bodyPadding.Top,
                 bodyMargin.Right + bodyPadding.Right, bodyMargin.Bottom + bodyPadding.Bottom);
@@ -1010,9 +1019,16 @@ namespace HomeNet.Parsing
                     if (slash >= 0) template = shorthand.Substring(slash + 1);
                 }
 
-                if (string.IsNullOrWhiteSpace(template) || template.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)) return null;
-                layout.Kind = RowKind.Grid;
-                layout.TemplateColumns = template.Trim();
+                if (string.IsNullOrWhiteSpace(template) || template.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
+                {
+                    // A grid without columns is one column: every child (text, label, input) gets its own row
+                    layout.Kind = RowKind.Column;
+                }
+                else
+                {
+                    layout.Kind = RowKind.Grid;
+                }
+                layout.TemplateColumns = template?.Trim();
                 layout.AlignItems = GetStyle(styles, "align-items")?.Trim().ToLowerInvariant();
             }
             else if (node.Is("ul", "ol", "menu", "dir"))
@@ -1153,8 +1169,8 @@ namespace HomeNet.Parsing
             double contentMin = measure.Min;
             double contentMax = Math.Max(measure.Max, measure.Min);
 
-            double box = HorizontalBox(styles, em, includeMargins: false);
-            double margins = HorizontalBox(styles, em, includeMargins: true) - box;
+            double box = HorizontalBox(styles, em, includeMargins: false, containerWidth);
+            double margins = HorizontalBox(styles, em, includeMargins: true, containerWidth) - box;
             bool borderBox = string.Equals(GetStyle(styles, "box-sizing")?.Trim(), "border-box", StringComparison.OrdinalIgnoreCase);
 
             // A CSS width/min/max converted to the item's outer width (margins included)
@@ -1457,7 +1473,7 @@ namespace HomeNet.Parsing
 
             itemCtx.RowItem = false;
             var paragraph = new Paragraph { Margin = new Thickness(0) };
-            if (node.IsElement)
+            if (node.IsElement && !AtomicInlineTags.Contains(node.TagName))
             {
                 // The item's box goes on the paragraph, so RenderInline must not add it again as spacing
                 Dictionary<string, string> styles = GetStyles(node);
@@ -1757,12 +1773,12 @@ namespace HomeNet.Parsing
         }
 
         // Horizontal padding + border (and margins if asked) of an element
-        private static double HorizontalBox(Dictionary<string, string> styles, double em, bool includeMargins)
+        private static double HorizontalBox(Dictionary<string, string> styles, double em, bool includeMargins, double? containerWidth = null)
         {
             if (styles == null || styles.Count == 0) return 0;
 
             Thickness padding = new Thickness(0);
-            ReadSides(styles, "padding-", em, ref padding);
+            ReadSides(styles, "padding-", em, ref padding, containerWidth);
             double total = Horizontal(padding);
 
             if (ReadBorder(styles, out Thickness border, out _)) total += Horizontal(border);
@@ -1770,7 +1786,7 @@ namespace HomeNet.Parsing
             if (includeMargins)
             {
                 Thickness margin = new Thickness(0);
-                ReadSides(styles, "margin-", em, ref margin);
+                ReadSides(styles, "margin-", em, ref margin, containerWidth);
                 total += Horizontal(margin);
             }
 
@@ -1954,6 +1970,71 @@ namespace HomeNet.Parsing
 
         #endregion
 
+        #region Inline-block boxes
+
+        // WPF inline elements can only paint a background behind their text. An inline-block with a background,
+        // border or vertical padding becomes a Border (padding, corner radius) holding a TextBlock with its content.
+        private bool TryRenderInlineBox(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
+            if (!node.IsElement || AtomicInlineTags.Contains(node.TagName) || ctx.Depth > MaxRenderDepth - 10) return false;
+
+            Dictionary<string, string> styles = GetStyles(node);
+            string display = GetDisplay(styles);
+            if (display != "inline-block" && display != "inline-flex" && display != "inline-grid") return false;
+            if (HasBlockDescendant(node)) return false;
+
+            Brush background = ParseBackground(styles);
+            bool hasBorder = ReadBorder(styles, out Thickness border, out string borderColor) && !IsZero(border);
+            Thickness padding = new Thickness(0);
+            ReadSides(styles, "padding-", ctx.FontSize, ref padding, ctx.AvailableWidth);
+            if (background == null && !hasBorder && padding.Top + padding.Bottom < 1) return false;
+
+            Thickness margin = new Thickness(0);
+            ReadSides(styles, "margin-", ctx.FontSize, ref margin, ctx.AvailableWidth);
+
+            var text = new TextBlock
+            {
+                TextWrapping = TextWrapping.Wrap,
+                MaxWidth = Math.Max(16, ctx.AvailableWidth - Horizontal(padding) - Horizontal(border) - Horizontal(margin))
+            };
+
+            RenderContext inner = ctx.Derive();
+            inner.BlockifiedNode = node;
+            var innerState = new InlineState();
+            RenderInline(node, text.Inlines, inner, innerState);
+            if (!innerState.HasContent) return false;
+            TrimTrailingWhitespace(text.Inlines);
+
+            var box = new Border
+            {
+                Child = text,
+                Background = background,
+                Padding = padding,
+                BorderThickness = hasBorder ? border : new Thickness(0),
+                BorderBrush = hasBorder ? (ParseCssColor(borderColor) ?? GetStyleColor(styles) ?? Brushes.Black) : null,
+                CornerRadius = new CornerRadius(ParseBorderRadius(styles, ctx.FontSize)),
+                Margin = new Thickness(margin.Left, 0, margin.Right, 0)
+            };
+
+            target.Add(new InlineUIContainer(box) { BaselineAlignment = BaselineAlignment.Center });
+            state.HasContent = true;
+            state.LastWasSpace = false;
+            return true;
+        }
+
+        // First radius of border-radius (WPF corners are circular, one value per corner)
+        private static double ParseBorderRadius(Dictionary<string, string> styles, double em)
+        {
+            string value = GetStyle(styles, "border-radius") ?? GetStyle(styles, "border-top-left-radius");
+            if (string.IsNullOrWhiteSpace(value)) return 0;
+
+            string first = CssParser.SplitWhitespaceTopLevel(value.Split('/')[0]).FirstOrDefault();
+            double? radius = first != null && !first.EndsWith("%") ? ParseCssLength(first, em, allowPercent: false) : null;
+            return Math.Max(0, Math.Min(radius ?? 0, 200));
+        }
+
+        #endregion
+
         #region Floats with text wrap
 
         // float: left/right, or the legacy align=left/right on images and tables
@@ -2037,7 +2118,7 @@ namespace HomeNet.Parsing
             value = value.Trim();
             if (TryParsePercent(value, out double percent)) return containerWidth * percent / 100.0;
 
-            double? length = ParseCssLength(value, em, allowPercent: false);
+            double? length = value.IndexOf('(') >= 0 ? EvaluateCssMath(value, em, containerWidth) : ParseCssLength(value, em, allowPercent: false);
             return length.HasValue && length.Value >= 0 ? length : null;
         }
 
@@ -2288,7 +2369,7 @@ namespace HomeNet.Parsing
                     if (type == "checkbox" || type == "radio") measure.AddAtomic(ControlFontSize + 8);
                     else if (type == "submit" || type == "button" || type == "reset" || type == "image")
                         measure.AddAtomic(MeasureText(FirstNonEmpty(node.GetAttribute("value"), "Submit"), ControlFontSize, false) + 28);
-                    else measure.AddAtomic(GetInputWidth(node) + 4);
+                    else measure.AddAtomic(GetInputWidth(node, null) + 4);
                     return;
 
                 case "button":
@@ -2636,14 +2717,14 @@ namespace HomeNet.Parsing
             bool applied = false;
 
             Thickness margin = block.Margin;
-            if (ReadSides(styles, "margin-", ctx.FontSize, ref margin))
+            if (ReadSides(styles, "margin-", ctx.FontSize, ref margin, ctx.AvailableWidth))
             {
                 block.Margin = margin;
                 applied |= !IsZero(margin);
             }
 
             Thickness padding = block.Padding;
-            if (ReadSides(styles, "padding-", ctx.FontSize, ref padding))
+            if (ReadSides(styles, "padding-", ctx.FontSize, ref padding, ctx.AvailableWidth))
             {
                 block.Padding = padding;
                 applied |= !IsZero(padding);
@@ -2676,7 +2757,8 @@ namespace HomeNet.Parsing
         }
 
         // Reads prefix + top/right/bottom/left (shorthands are already expanded by CssParser) into an existing Thickness
-        private static bool ReadSides(Dictionary<string, string> styles, string prefix, double emBase, ref Thickness thickness)
+        // percentBase: width of the containing block; CSS resolves % margins and paddings (all four sides) against it
+        private static bool ReadSides(Dictionary<string, string> styles, string prefix, double emBase, ref Thickness thickness, double? percentBase = null)
         {
             bool any = false;
             double top = thickness.Top, right = thickness.Right, bottom = thickness.Bottom, left = thickness.Left;
@@ -2685,9 +2767,15 @@ namespace HomeNet.Parsing
             {
                 string value = GetStyle(styles, prefix + side);
                 if (value == null) return null;
+                value = value.Trim();
                 if (value.Equals("auto", StringComparison.OrdinalIgnoreCase)) return 0;
-                double? length = ParseCssLength(value, emBase, allowPercent: false);
-                return length.HasValue ? Math.Max(0, Math.Min(length.Value, 200)) : (double?)null;
+
+                double? length;
+                if (TryParsePercent(value, out double percent)) length = percentBase.HasValue ? percentBase.Value * percent / 100.0 : (double?)null;
+                else if (value.IndexOf('(') >= 0) length = EvaluateCssMath(value, emBase, percentBase);
+                else length = ParseCssLength(value, emBase, allowPercent: false);
+
+                return length.HasValue ? Math.Max(0, Math.Min(length.Value, 4000)) : (double?)null;
             }
 
             double? v;
@@ -2797,6 +2885,9 @@ namespace HomeNet.Parsing
 
             string tag = node.TagName;
             RenderContext childCtx = ctx.Derive();
+
+            // An inline-block with a visible box (a link styled as a button, a badge): a real box on the line
+            if (!ReferenceEquals(ctx.BlockifiedNode, node) && TryRenderInlineBox(node, target, ctx, state)) return;
 
             // A floated image or box inside text: the text wraps around it
             if (!ctx.NoFloaters && ctx.LinkHref == null && GetFloatSide(node) != null && TryCreateFloater(node, ctx, out Floater inlineFloater))
@@ -2942,8 +3033,8 @@ namespace HomeNet.Parsing
             if (spanStyles.Count > 0 && !ReferenceEquals(ctx.BlockifiedNode, node))
             {
                 Thickness margin = new Thickness(0), padding = new Thickness(0);
-                ReadSides(spanStyles, "margin-", childCtx.FontSize, ref margin);
-                ReadSides(spanStyles, "padding-", childCtx.FontSize, ref padding);
+                ReadSides(spanStyles, "margin-", childCtx.FontSize, ref margin, ctx.AvailableWidth);
+                ReadSides(spanStyles, "padding-", childCtx.FontSize, ref padding, ctx.AvailableWidth);
                 ReadBorder(spanStyles, out Thickness border, out _);
                 spaceBefore = margin.Left + padding.Left + border.Left;
                 spaceAfter = margin.Right + padding.Right + border.Right;
@@ -3403,7 +3494,7 @@ namespace HomeNet.Parsing
                 case "password":
                     var passwordBox = new PasswordBox
                     {
-                        Width = GetInputWidth(node),
+                        Width = GetInputWidth(node, ctx.AvailableWidth),
                         MinHeight = 24,
                         VerticalContentAlignment = VerticalAlignment.Center,
                         Padding = new Thickness(4, 1, 4, 1),
@@ -3430,7 +3521,7 @@ namespace HomeNet.Parsing
                     var textBox = new TextBox
                     {
                         Text = value,
-                        Width = GetInputWidth(node),
+                        Width = GetInputWidth(node, ctx.AvailableWidth),
                         MinHeight = 24,
                         VerticalContentAlignment = VerticalAlignment.Center,
                         Padding = new Thickness(4, 1, 4, 1),
@@ -3452,6 +3543,7 @@ namespace HomeNet.Parsing
             }
 
             if (node.HasAttribute("disabled")) control.IsEnabled = false;
+            if (control is Control styled) ApplyControlStyles(styled, node, ctx);
             AddControl(control, target, state);
         }
 
@@ -3479,6 +3571,7 @@ namespace HomeNet.Parsing
             }
 
             if (node.HasAttribute("disabled")) button.IsEnabled = false;
+            ApplyControlStyles(button, node, ctx);
             AddControl(button, target, state);
         }
 
@@ -3507,6 +3600,9 @@ namespace HomeNet.Parsing
             ctx.Form?.AddField(node.GetAttribute("name"), () => (combo.SelectedItem as ComboBoxItem)?.Tag as string);
 
             if (node.HasAttribute("disabled")) combo.IsEnabled = false;
+            double? comboWidth = GetCssControlWidth(node, ctx.AvailableWidth);
+            if (comboWidth.HasValue) combo.Width = comboWidth.Value;
+            ApplyControlStyles(combo, node, ctx);
             AddControl(combo, target, state);
         }
 
@@ -3532,6 +3628,9 @@ namespace HomeNet.Parsing
 
             ctx.Form?.AddField(node.GetAttribute("name"), () => box.Text);
             if (node.HasAttribute("disabled")) box.IsEnabled = false;
+            double? areaWidth = GetCssControlWidth(node, ctx.AvailableWidth);
+            if (areaWidth.HasValue) box.Width = areaWidth.Value;
+            ApplyControlStyles(box, node, ctx);
             AddControl(box, target, state);
         }
 
@@ -3545,14 +3644,69 @@ namespace HomeNet.Parsing
         // Browsers size text inputs by their "size" attribute (default 20 characters) unless CSS sets a width
         private const double ControlFontSize = BaseFontSize * 13.333 / 16.0;
 
-        private double GetInputWidth(DomNode node)
+        // containerWidth: the line the control sits on. Null while measuring content: like browsers, a % width
+        // then counts as auto, so width:100% inputs don't force their column to be as wide as the window.
+        private double GetInputWidth(DomNode node, double? containerWidth)
         {
-            string cssWidth = GetStyle(GetStyles(node), "width");
-            double? width = ParseWidthSpec(cssWidth, _viewportWidth);
+            double? width = GetCssControlWidth(node, containerWidth);
             if (width.HasValue && width.Value > 0) return width.Value;
 
             int size = int.TryParse(node.GetAttribute("size"), out int parsed) && parsed > 0 ? parsed : 20;
             return size * MeasureText("0", ControlFontSize, false) + 12;
+        }
+
+        // CSS width of a form control as its outer width (the 2px side margins of HomeNet's controls included)
+        private double? GetCssControlWidth(DomNode node, double? containerWidth)
+        {
+            Dictionary<string, string> styles = GetStyles(node);
+            string value = GetStyle(styles, "width");
+            if (string.IsNullOrWhiteSpace(value) || value.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase)) return null;
+
+            bool relative = value.Contains("%") || value.Contains("(");
+            if (relative && !containerWidth.HasValue) return null;
+
+            double? width = ParseBoxLength(value, ControlFontSize, containerWidth ?? _viewportWidth);
+            if (!width.HasValue || width.Value <= 0) return null;
+
+            bool borderBox = string.Equals(GetStyle(styles, "box-sizing")?.Trim(), "border-box", StringComparison.OrdinalIgnoreCase);
+            if (!borderBox) width += HorizontalBox(styles, ControlFontSize, includeMargins: false, containerWidth);
+
+            double max = containerWidth.HasValue ? containerWidth.Value - 4 : double.MaxValue;
+            return Math.Max(16, Math.Min(width.Value - (relative ? 4 : 0), max));
+        }
+
+        // padding, border, background, colour and font size from CSS on a WPF control
+        private void ApplyControlStyles(Control control, DomNode node, RenderContext ctx)
+        {
+            Dictionary<string, string> styles = GetStyles(node);
+            if (styles.Count == 0) return;
+
+            Thickness padding = control.Padding;
+            if (ReadSides(styles, "padding-", ctx.FontSize, ref padding, ctx.AvailableWidth)) control.Padding = padding;
+
+            if (ReadBorder(styles, out Thickness border, out string borderColor))
+            {
+                control.BorderThickness = border;
+                Brush borderBrush = ParseCssColor(borderColor);
+                if (borderBrush != null) control.BorderBrush = borderBrush;
+            }
+
+            Brush background = ParseBackground(styles);
+            if (background != null) control.Background = background;
+
+            Brush foreground = ParseCssColor(GetStyle(styles, "color"));
+            if (foreground != null) control.Foreground = foreground;
+
+            // font: inherit / font-size: inherit means the page's text size instead of the small control default
+            string font = GetStyle(styles, "font")?.Trim().ToLowerInvariant();
+            double? size = ParseFontSize(GetStyle(styles, "font-size"), ctx.FontSize);
+            if (size.HasValue) control.FontSize = size.Value;
+            else if (font == "inherit" || GetStyle(styles, "font-size")?.Trim().ToLowerInvariant() == "inherit") control.FontSize = ctx.FontSize;
+
+            string weight = GetStyle(styles, "font-weight")?.Trim().ToLowerInvariant();
+            if (weight == "bold" || weight == "bolder" || (int.TryParse(weight, out int w) && w >= 600)) control.FontWeight = FontWeights.Bold;
+
+            if (control is TextBox || control is PasswordBox) control.MinHeight = Math.Max(control.MinHeight, control.FontSize * 1.4 + padding.Top + padding.Bottom);
         }
 
         private void SubmitForm(FormContext form, string submitterName, string submitterValue)
@@ -4088,6 +4242,7 @@ namespace HomeNet.Parsing
         private static double? ParseCssLength(string value, double emBase, bool allowPercent)
         {
             if (string.IsNullOrWhiteSpace(value)) return null;
+            if (value.IndexOf('(') >= 0) return EvaluateCssMath(value, emBase, allowPercent ? emBase : (double?)null);
 
             Match match = CssLengthRegex.Match(value.Trim().ToLowerInvariant());
             if (!match.Success) return null;
@@ -4112,6 +4267,166 @@ namespace HomeNet.Parsing
                     return number.Value * emBase * 0.5;
                 case "%": return allowPercent ? number.Value * emBase / 100.0 : (double?)null;
                 default: return number.Value;
+            }
+        }
+
+        // calc(), min(), max() and clamp() (also nested, and bare arithmetic inside min/max as CSS allows).
+        // Lengths become px; % is a share of percentBase (null: % isn't allowed here). Unknown input gives null.
+        private static double? EvaluateCssMath(string value, double emBase, double? percentBase)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            var parser = new CssMathParser(value.Trim().ToLowerInvariant(), emBase, percentBase);
+            double result = parser.ParseExpression();
+            parser.SkipSpaces();
+            return parser.Failed || !parser.AtEnd || double.IsNaN(result) || double.IsInfinity(result) ? (double?)null : result;
+        }
+
+        private sealed class CssMathParser
+        {
+            private readonly string _text;
+            private readonly double _em;
+            private readonly double? _percentBase;
+            private int _pos;
+            private int _depth;
+            public bool Failed;
+
+            public CssMathParser(string text, double em, double? percentBase)
+            {
+                _text = text;
+                _em = em;
+                _percentBase = percentBase;
+            }
+
+            public bool AtEnd => _pos >= _text.Length;
+
+            public void SkipSpaces()
+            {
+                while (_pos < _text.Length && char.IsWhiteSpace(_text[_pos])) _pos++;
+            }
+
+            // sum := product (('+' | '-') product)*
+            public double ParseExpression()
+            {
+                double value = ParseProduct();
+                while (!Failed)
+                {
+                    SkipSpaces();
+                    if (AtEnd || (_text[_pos] != '+' && _text[_pos] != '-')) break;
+                    char op = _text[_pos++];
+                    double right = ParseProduct();
+                    value = op == '+' ? value + right : value - right;
+                }
+                return value;
+            }
+
+            private double ParseProduct()
+            {
+                double value = ParseFactor();
+                while (!Failed)
+                {
+                    SkipSpaces();
+                    if (AtEnd || (_text[_pos] != '*' && _text[_pos] != '/')) break;
+                    char op = _text[_pos++];
+                    double right = ParseFactor();
+                    if (op == '/' && right == 0) { Failed = true; return 0; }
+                    value = op == '*' ? value * right : value / right;
+                }
+                return value;
+            }
+
+            private double ParseFactor()
+            {
+                SkipSpaces();
+                if (AtEnd || ++_depth > 32) { Failed = true; return 0; }
+
+                try
+                {
+                    if (_text[_pos] == '(')
+                    {
+                        _pos++;
+                        double inner = ParseExpression();
+                        Expect(')');
+                        return inner;
+                    }
+
+                    if (char.IsLetter(_text[_pos]) || (_text[_pos] == '-' && _pos + 1 < _text.Length && char.IsLetter(_text[_pos + 1])))
+                    {
+                        int nameStart = _pos;
+                        while (_pos < _text.Length && (char.IsLetter(_text[_pos]) || _text[_pos] == '-')) _pos++;
+                        string name = _text.Substring(nameStart, _pos - nameStart);
+                        if (name.StartsWith("-webkit-")) name = name.Substring(8);
+                        if (AtEnd || _text[_pos] != '(') { Failed = true; return 0; }
+                        _pos++;
+
+                        var args = new List<double> { ParseExpression() };
+                        SkipSpaces();
+                        while (!Failed && !AtEnd && _text[_pos] == ',')
+                        {
+                            _pos++;
+                            args.Add(ParseExpression());
+                            SkipSpaces();
+                        }
+                        Expect(')');
+
+                        switch (name)
+                        {
+                            case "calc": return args[0];
+                            case "min": return args.Min();
+                            case "max": return args.Max();
+                            case "clamp":
+                                if (args.Count != 3) { Failed = true; return 0; }
+                                return Math.Max(args[0], Math.Min(args[1], args[2]));
+                            default:
+                                Failed = true; // var(), env(), attr() ...
+                                return 0;
+                        }
+                    }
+
+                    // number with an optional unit
+                    int start = _pos;
+                    if (_text[_pos] == '+' || _text[_pos] == '-') _pos++;
+                    while (_pos < _text.Length && (char.IsDigit(_text[_pos]) || _text[_pos] == '.')) _pos++;
+                    if (_pos == start) { Failed = true; return 0; }
+                    double? number = ParseNumber(_text.Substring(start, _pos - start));
+                    if (!number.HasValue) { Failed = true; return 0; }
+
+                    int unitStart = _pos;
+                    while (_pos < _text.Length && (char.IsLetter(_text[_pos]) || _text[_pos] == '%')) _pos++;
+                    string unit = _text.Substring(unitStart, _pos - unitStart);
+                    double viewport = t_viewportWidth > 0 ? t_viewportWidth : FallbackViewportWidth;
+
+                    switch (unit)
+                    {
+                        case "":
+                        case "px": return number.Value;
+                        case "pt": return number.Value * 96.0 / 72.0;
+                        case "em": return number.Value * _em;
+                        case "rem": return number.Value * (t_remBase > 0 ? t_remBase : BaseFontSize);
+                        case "vw":
+                        case "vmax": return number.Value * viewport / 100.0;
+                        case "vh":
+                        case "vmin": return number.Value * viewport * 0.625 / 100.0;
+                        case "ch":
+                        case "ex": return number.Value * _em * 0.5;
+                        case "%":
+                            if (!_percentBase.HasValue) { Failed = true; return 0; }
+                            return number.Value * _percentBase.Value / 100.0;
+                        default:
+                            Failed = true;
+                            return 0;
+                    }
+                }
+                finally
+                {
+                    _depth--;
+                }
+            }
+
+            private void Expect(char c)
+            {
+                SkipSpaces();
+                if (AtEnd || _text[_pos] != c) { Failed = true; return; }
+                _pos++;
             }
         }
 
