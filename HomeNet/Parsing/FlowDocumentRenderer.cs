@@ -49,6 +49,8 @@ namespace HomeNet.Parsing
         // What 1rem means for the page being rendered: the <html> element's computed font size (CSS spec).
         // Set at the start of Render; rendering only happens on the UI thread, so a thread-static is enough.
         [ThreadStatic] private static double t_remBase;
+        // What 1vw means (1% of the viewer width), set at the start of Render for the same reason
+        [ThreadStatic] private static double t_viewportWidth;
         private const int MaxRenderDepth = 150;
         // Only used when the caller doesn't pass the real viewer size
         private const double FallbackViewportWidth = 1000;
@@ -60,7 +62,7 @@ namespace HomeNet.Parsing
         private static readonly Brush BorderGray = Freeze(new SolidColorBrush(Color.FromRgb(200, 200, 200)));
         private static readonly Dictionary<string, string> EmptyStyles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, Brush> ColorCache = new Dictionary<string, Brush>(StringComparer.Ordinal);
-        private static readonly Regex CssLengthRegex = new Regex(@"^(-?\d*\.?\d+)\s*(px|pt|em|rem|%)?$", RegexOptions.Compiled);
+        private static readonly Regex CssLengthRegex = new Regex(@"^(-?\d*\.?\d+)\s*(px|pt|em|rem|%|vw|vh|vmin|vmax|ch|ex)?$", RegexOptions.Compiled);
         private static readonly Regex ColorTokenRegex = new Regex(@"(?:rgba?|hsla?)\([^)]*\)|#[0-9a-f]{3,8}\b|[a-z]+", RegexOptions.Compiled);
 
         private static readonly HashSet<string> BlockTags = new HashSet<string>
@@ -163,6 +165,7 @@ namespace HomeNet.Parsing
             // Font sizes cascade html -> body: html is relative to the 16px default, body to html, and rem to html.
             // (Sites like wikipedia.org set html to 62.5% and size everything in rem; treating rem as 16px made them 1.6x too big.)
             t_remBase = BaseFontSize;
+            t_viewportWidth = _viewportWidth;
             double htmlFontSize = ParseFontSize(GetStyle(htmlStyles, "font-size"), BaseFontSize) ?? BaseFontSize;
             t_remBase = htmlFontSize;
             double bodyFontSize = ParseFontSize(GetStyle(bodyStyles, "font-size"), htmlFontSize) ?? htmlFontSize;
@@ -223,14 +226,25 @@ namespace HomeNet.Parsing
             InlineCollection pendingInlines = null;
             InlineState state = null;
 
-            foreach (DomNode child in parent.Children)
+            List<DomNode> children = parent.Children;
+            for (int index = 0; index < children.Count; index++)
             {
+                DomNode child = children[index];
                 if (child.IsElement && ShouldSkip(child)) continue;
 
                 if (child.IsElement && IsBlockLevel(child))
                 {
                     FlushParagraph(pending, state, target);
                     pending = null;
+
+                    // Floats and inline-block boxes next to each other share a line
+                    RowLayout run = CollectSideBySideRun(children, ref index);
+                    if (run != null)
+                    {
+                        RenderRow(run, target, ctx);
+                        continue;
+                    }
+
                     RenderBlockElement(child, target, ctx);
                     continue;
                 }
@@ -251,6 +265,40 @@ namespace HomeNet.Parsing
             FlushParagraph(pending, state, target);
         }
 
+        // From children[index]: a run of floats / inline-block boxes (whitespace between them allowed) becomes one row.
+        // On success index points at the run's last element.
+        private RowLayout CollectSideBySideRun(List<DomNode> children, ref int index)
+        {
+            if (!IsSideBySide(children[index])) return null;
+
+            var items = new List<DomNode>();
+            int last = index;
+            bool anyEnd = false;
+            for (int i = index; i < children.Count; i++)
+            {
+                DomNode child = children[i];
+                if (child.IsText && IsCollapsibleWhitespace(child.Text)) continue;
+                if (child.IsElement && ShouldSkip(child)) continue;
+                if (!IsSideBySide(child)) break;
+
+                items.Add(child);
+                anyEnd |= IsFloatEnd(GetStyles(child));
+                last = i;
+            }
+
+            if (items.Count < 2 && !anyEnd) return null;
+
+            index = last;
+            DomNode parent = children[index].Parent;
+            return new RowLayout
+            {
+                Kind = RowKind.Floats,
+                Wrap = true,
+                Items = items,
+                Justify = parent != null ? JustifyFromTextAlign(GetStyles(parent)) : null
+            };
+        }
+
         private void RenderBlockElement(DomNode node, BlockCollection target, RenderContext ctx)
         {
             if (ShouldSkip(node)) return;
@@ -266,13 +314,22 @@ namespace HomeNet.Parsing
             RenderContext childCtx = ctx.Derive();
             string tag = node.TagName;
 
-            switch (tag)
+            // A flex/grid item already got its width from the row; its own width and max-width are used up
+            bool sizedByRow = ctx.RowItem;
+            childCtx.RowItem = false;
+
+            RowLayout row = GetRowLayout(node, styles);
+            bool isList = tag == "ul" || tag == "ol" || tag == "menu" || tag == "dir";
+
+            switch (row == null ? tag : string.Empty)
             {
                 case "ul":
                 case "ol":
                 case "menu":
                 case "dir":
-                    RenderList(node, target, childCtx, styles);
+                    // A list whose items were all made inline (a menu) is laid out as one line of inline content below
+                    if (!HasBlockDescendant(node)) break;
+                    RenderList(node, target, childCtx, styles, sizedByRow);
                     return;
 
                 case "table":
@@ -302,14 +359,39 @@ namespace HomeNet.Parsing
                 if (!string.IsNullOrWhiteSpace(href)) childCtx.LinkHref = href;
             }
 
+            // <center> and align=center also centre the blocks inside them (tables, sized boxes)
+            string alignAttribute = node.GetAttribute("align").Trim().ToLowerInvariant();
+            if (tag == "center" || alignAttribute == "center" || alignAttribute == "middle") childCtx.CenterBlocks = true;
+            else if (alignAttribute == "left" || alignAttribute == "right") childCtx.CenterBlocks = false;
+
+            if (row != null)
+            {
+                // Flexbox, grid or a floated menu: the children become the columns of a row
+                var container = new Section();
+                ApplyBlockDefaults(node, container, childCtx);
+                if (sizedByRow && tag == "li") container.Margin = new Thickness(0);
+                ApplyTextStyles(container, styles, childCtx);
+                ApplyBlockAlignment(container, node, styles);
+                ApplyBoxStyles(container, styles, childCtx);
+                if (!sizedByRow) ApplyWidthConstraint(container, styles, ctx);
+                ShrinkAvailableWidth(childCtx, container);
+                if (isList) childCtx.ListDepth++;
+
+                RenderRow(row, container.Blocks, childCtx);
+                if (container.Blocks.Count > 0) target.Add(container);
+                return;
+            }
+
             if (!HasBlockDescendant(node))
             {
                 // Only inline content: the element becomes a single Paragraph
                 var paragraph = new Paragraph();
                 ApplyBlockDefaults(node, paragraph, childCtx);
+                if (sizedByRow && tag == "li") paragraph.Margin = new Thickness(0);
                 ApplyTextStyles(paragraph, styles, childCtx);
                 ApplyBlockAlignment(paragraph, node, styles);
                 ApplyBoxStyles(paragraph, styles, childCtx);
+                if (!sizedByRow) ApplyWidthConstraint(paragraph, styles, ctx);
                 ShrinkAvailableWidth(childCtx, paragraph);
 
                 var state = new InlineState();
@@ -324,10 +406,12 @@ namespace HomeNet.Parsing
             }
 
             var section = new Section();
-            bool styled = ApplyBlockDefaults(node, section, childCtx)
-                        | ApplyTextStyles(section, styles, childCtx)
-                        | ApplyBlockAlignment(section, node, styles)
-                        | ApplyBoxStyles(section, styles, childCtx);
+            bool styled = ApplyBlockDefaults(node, section, childCtx);
+            if (sizedByRow && tag == "li") section.Margin = new Thickness(0);
+            styled |= ApplyTextStyles(section, styles, childCtx)
+                    | ApplyBlockAlignment(section, node, styles)
+                    | ApplyBoxStyles(section, styles, childCtx);
+            if (!sizedByRow) styled |= ApplyWidthConstraint(section, styles, ctx);
 
             if (!styled)
             {
@@ -344,7 +428,7 @@ namespace HomeNet.Parsing
             }
         }
 
-        private void RenderList(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles)
+        private void RenderList(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles, bool sizedByRow = false)
         {
             bool ordered = node.TagName == "ol";
             bool topLevel = ctx.ListDepth == 0;
@@ -380,6 +464,7 @@ namespace HomeNet.Parsing
 
             ApplyTextStyles(list, styles, ctx);
             ApplyBoxStyles(list, styles, ctx);
+            if (!sizedByRow) ApplyWidthConstraint(list, styles, ctx);
             ShrinkAvailableWidth(ctx, list);
             ctx.ListDepth++;
 
@@ -665,6 +750,24 @@ namespace HomeNet.Parsing
                 });
             }
 
+            // A table narrower than its container: align=center, margin: 0 auto or <center> centre it
+            if (!stretch)
+            {
+                double naturalWidth = widths.Sum() + cellSpacing * (columnCount + 1) + Horizontal(table.Padding) + Horizontal(table.BorderThickness);
+                double leftover = ctx.AvailableWidth - Horizontal(table.Margin) - naturalWidth;
+                if (leftover >= 1)
+                {
+                    string align = node.GetAttribute("align").Trim().ToLowerInvariant();
+                    bool autoLeft = IsAuto(GetStyle(styles, "margin-left"));
+                    bool autoRight = IsAuto(GetStyle(styles, "margin-right"));
+                    Thickness m = table.Margin;
+                    if ((autoLeft && autoRight) || align == "center" || (ctx.CenterBlocks && !autoLeft && !autoRight && align != "left" && align != "right"))
+                        table.Margin = new Thickness(m.Left + leftover / 2, m.Top, m.Right + leftover / 2, m.Bottom);
+                    else if (autoLeft || align == "right")
+                        table.Margin = new Thickness(m.Left + leftover, m.Top, m.Right, m.Bottom);
+                }
+            }
+
             // 5. Build rows and cells; each cell's content knows how wide its column is
             var group = new TableRowGroup();
             foreach (PlacedRow placedRow in placedRows)
@@ -750,6 +853,945 @@ namespace HomeNet.Parsing
             ReadSides(cellStyles, "padding-", fontSize, ref padding);
             return padding;
         }
+
+        #region Horizontal layout (flexbox, grid, floats, inline-block)
+
+        // WPF flow content only stacks blocks vertically, so anything CSS places side by side becomes a borderless
+        // one-row Table: every item gets a column sized by CSS rules, and free space goes to spacer columns.
+        private enum RowKind { Flex, Column, Grid, Floats }
+
+        private sealed class RowLayout
+        {
+            public RowKind Kind;
+            public bool Wrap;
+            public bool Reverse;
+            public string Justify;        // justify-content (or text-align for float / inline-block rows)
+            public double ColumnGap;
+            public double RowGap;
+            public string TemplateColumns; // grid-template-columns
+            public List<DomNode> Items = new List<DomNode>();
+        }
+
+        private sealed class RowItem
+        {
+            public DomNode Node;
+            public double Basis;          // hypothetical outer width, margins included
+            public double MinSize;        // never shrinks below this
+            public double? MaxSize;
+            public double Grow;
+            public double Shrink;
+            public bool AlignEnd;         // float: right
+            public bool AutoMarginLeft;
+            public bool AutoMarginRight;
+            public double Width;          // final outer width
+            public bool Flexible;         // grew into free space: follows window resizes
+        }
+
+        private sealed class GridTrack
+        {
+            public double Fixed = -1;     // px, or -1
+            public double Fr;             // flexible factor, or 0
+            public double Min;            // lower bound for fr tracks
+            public bool IsAuto => Fixed < 0 && Fr <= 0;
+        }
+
+        private sealed class RowColumn
+        {
+            public double Width;
+            public bool Star;
+            public RowItem Item;          // null for a spacer
+        }
+
+        // Elements whose children never become a CSS row here: tables have their own layout, the rest are replaced or raw
+        private static readonly HashSet<string> NonRowTags = new HashSet<string>
+        {
+            "table", "tbody", "thead", "tfoot", "tr", "td", "th", "caption", "pre", "listing", "xmp", "plaintext",
+            "select", "textarea", "button", "html", "body"
+        };
+
+        private static readonly HashSet<string> InlineLevelDisplays = new HashSet<string>
+        {
+            "inline", "inline-block", "inline-flex", "inline-grid", "inline-table"
+        };
+
+        private static string GetDisplay(Dictionary<string, string> styles) => GetStyle(styles, "display")?.Trim().ToLowerInvariant();
+
+        private static string GetFloat(Dictionary<string, string> styles)
+        {
+            string value = GetStyle(styles, "float")?.Trim().ToLowerInvariant();
+            return value == "left" || value == "right" || value == "inline-start" || value == "inline-end" ? value : null;
+        }
+
+        // An element that sits beside its siblings instead of below them: a float or an inline-block box
+        private bool IsSideBySide(DomNode node)
+        {
+            if (!node.IsElement || ShouldSkip(node)) return false;
+            Dictionary<string, string> styles = GetStyles(node);
+            if (GetFloat(styles) != null) return true;
+            string display = GetDisplay(styles);
+            return display != null && display != "inline" && InlineLevelDisplays.Contains(display);
+        }
+
+        private static bool IsFloatEnd(Dictionary<string, string> styles)
+        {
+            string value = GetFloat(styles);
+            return value == "right" || value == "inline-end";
+        }
+
+        // Decides whether an element lays out its children in a row (or a grid). Null means normal block flow.
+        private RowLayout GetRowLayout(DomNode node, Dictionary<string, string> styles)
+        {
+            if (!node.IsElement || NonRowTags.Contains(node.TagName) || styles == null) return null;
+
+            string display = GetDisplay(styles);
+            var layout = new RowLayout();
+
+            if (display == "flex" || display == "inline-flex")
+            {
+                string flow = GetStyle(styles, "flex-flow")?.ToLowerInvariant() ?? string.Empty;
+                string direction = GetStyle(styles, "flex-direction")?.Trim().ToLowerInvariant()
+                                   ?? flow.Split(' ').FirstOrDefault(t => t.StartsWith("row") || t.StartsWith("column")) ?? "row";
+                string wrap = GetStyle(styles, "flex-wrap")?.Trim().ToLowerInvariant()
+                              ?? flow.Split(' ').FirstOrDefault(t => t.Contains("wrap")) ?? "nowrap";
+
+                layout.Kind = direction.StartsWith("column") ? RowKind.Column : RowKind.Flex;
+                layout.Reverse = direction.EndsWith("-reverse");
+                layout.Wrap = wrap == "wrap" || wrap == "wrap-reverse";
+                layout.Justify = GetStyle(styles, "justify-content")?.Trim().ToLowerInvariant();
+            }
+            else if (display == "grid" || display == "inline-grid")
+            {
+                string template = GetStyle(styles, "grid-template-columns");
+                if (template == null)
+                {
+                    // grid-template: <rows> / <columns>
+                    string shorthand = GetStyle(styles, "grid-template");
+                    int slash = shorthand?.IndexOf('/') ?? -1;
+                    if (slash >= 0) template = shorthand.Substring(slash + 1);
+                }
+
+                if (string.IsNullOrWhiteSpace(template) || template.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)) return null;
+                layout.Kind = RowKind.Grid;
+                layout.TemplateColumns = template.Trim();
+            }
+            else if (node.Is("ul", "ol", "menu", "dir"))
+            {
+                // Classic menus: list items floated or made inline-block
+                layout.Kind = RowKind.Floats;
+                layout.Wrap = true;
+            }
+            else
+            {
+                return null;
+            }
+
+            CollectRowItems(node, layout.Items, 0);
+            if (layout.Items.Count == 0) return null;
+
+            if (layout.Kind == RowKind.Floats)
+            {
+                bool anyEnd = false;
+                foreach (DomNode item in layout.Items)
+                {
+                    if (!IsSideBySide(item)) return null;
+                    anyEnd |= IsFloatEnd(GetStyles(item));
+                }
+                if (layout.Items.Count < 2 && !anyEnd) return null;
+                layout.Justify = JustifyFromTextAlign(styles);
+            }
+
+            // gap: <row-gap> <column-gap>
+            List<string> gap = CssParser.SplitWhitespaceTopLevel(GetStyle(styles, "gap") ?? GetStyle(styles, "grid-gap") ?? string.Empty);
+            string columnGap = GetStyle(styles, "column-gap") ?? GetStyle(styles, "grid-column-gap") ?? (gap.Count > 1 ? gap[1] : gap.FirstOrDefault());
+            string rowGap = GetStyle(styles, "row-gap") ?? GetStyle(styles, "grid-row-gap") ?? gap.FirstOrDefault();
+            double em = ParseFontSize(GetStyle(styles, "font-size"), BaseFontSize) ?? BaseFontSize;
+            layout.ColumnGap = Math.Max(0, Math.Min(ParseCssLength(columnGap, em, allowPercent: false) ?? 0, 200));
+            layout.RowGap = Math.Max(0, Math.Min(ParseCssLength(rowGap, em, allowPercent: false) ?? 0, 200));
+            return layout;
+        }
+
+        private static string JustifyFromTextAlign(Dictionary<string, string> styles)
+        {
+            switch (GetStyle(styles, "text-align")?.Trim().ToLowerInvariant())
+            {
+                case "center":
+                case "-webkit-center":
+                    return "center";
+                case "right":
+                case "end":
+                case "-webkit-right":
+                    return "flex-end";
+                default:
+                    return null;
+            }
+        }
+
+        // Children that become items: elements (display:contents is looked through) and runs of real text
+        private void CollectRowItems(DomNode container, List<DomNode> items, int depth)
+        {
+            foreach (DomNode child in container.Children)
+            {
+                if (child.IsText)
+                {
+                    if (!IsCollapsibleWhitespace(child.Text)) items.Add(child);
+                    continue;
+                }
+
+                if (!child.IsElement || ShouldSkip(child)) continue;
+
+                if (depth < 10 && GetDisplay(GetStyles(child)) == "contents")
+                {
+                    CollectRowItems(child, items, depth + 1);
+                    continue;
+                }
+
+                items.Add(child);
+            }
+        }
+
+        private void RenderRow(RowLayout layout, BlockCollection target, RenderContext ctx)
+        {
+            if (layout.Kind == RowKind.Column)
+            {
+                // A column flexbox is normal flow, except that every child (even an inline one) is its own block
+                IEnumerable<DomNode> ordered = layout.Reverse ? Enumerable.Reverse(layout.Items) : layout.Items;
+                bool first = true;
+                foreach (DomNode item in ordered)
+                {
+                    int before = target.Count;
+                    RenderRowItem(item, target, ctx, sizedByRow: false);
+                    if (!first && layout.RowGap > 0 && target.Count > before)
+                    {
+                        Block added = target.ElementAt(before);
+                        added.Margin = new Thickness(added.Margin.Left, added.Margin.Top + layout.RowGap, added.Margin.Right, added.Margin.Bottom);
+                    }
+                    if (target.Count > before) first = false;
+                }
+                return;
+            }
+
+            if (layout.Kind == RowKind.Grid)
+            {
+                RenderGrid(layout, target, ctx);
+                return;
+            }
+
+            double width = ctx.AvailableWidth;
+            bool flex = layout.Kind == RowKind.Flex;
+            var items = layout.Items.Select(n => MeasureRowItem(n, ctx, width, flex)).ToList();
+            if (layout.Reverse) items.Reverse();
+
+            if (layout.Kind == RowKind.Floats)
+            {
+                // Right floats stack from the right edge: the first one ends up rightmost
+                var left = items.Where(i => !i.AlignEnd);
+                var right = items.Where(i => i.AlignEnd).Reverse();
+                items = left.Concat(right).ToList();
+            }
+
+            bool firstLine = true;
+            foreach (List<RowItem> line in BreakIntoLines(items, width, layout.ColumnGap, layout.Wrap))
+            {
+                ResolveFlexibleLengths(line, width, layout.ColumnGap);
+                Table table = BuildRowTable(line, width, layout, ctx);
+                if (!firstLine && layout.RowGap > 0) table.Margin = new Thickness(0, layout.RowGap, 0, 0);
+                target.Add(table);
+                firstLine = false;
+            }
+        }
+
+        private RowItem MeasureRowItem(DomNode node, RenderContext ctx, double containerWidth, bool flex)
+        {
+            var item = new RowItem { Node = node, Shrink = flex ? 1 : 0 };
+            Dictionary<string, string> styles = node.IsElement ? GetStyles(node) : EmptyStyles;
+            double em = ParseFontSize(GetStyle(styles, "font-size"), ctx.FontSize) ?? ctx.FontSize;
+
+            var measure = new LineMeasure();
+            MeasureNode(node, ctx.FontSize, false, ctx.Preformatted, measure, 0);
+            measure.EndLine();
+            double contentMin = measure.Min;
+            double contentMax = Math.Max(measure.Max, measure.Min);
+
+            double box = HorizontalBox(styles, em, includeMargins: false);
+            double margins = HorizontalBox(styles, em, includeMargins: true) - box;
+            bool borderBox = string.Equals(GetStyle(styles, "box-sizing")?.Trim(), "border-box", StringComparison.OrdinalIgnoreCase);
+
+            // A CSS width/min/max converted to the item's outer width (margins included)
+            double? Outer(string value)
+            {
+                double? length = ParseBoxLength(value, em, containerWidth);
+                if (!length.HasValue) return null;
+                return (borderBox ? Math.Max(length.Value, box) : length.Value + box) + margins;
+            }
+
+            double? width = Outer(GetStyle(styles, "width"));
+            double? minWidth = Outer(GetStyle(styles, "min-width"));
+            item.MaxSize = Outer(GetStyle(styles, "max-width"));
+
+            double? basis = width;
+            if (flex)
+            {
+                ParseFlex(styles, out double grow, out double shrink, out string basisSpec);
+                item.Grow = grow;
+                item.Shrink = shrink;
+                if (basisSpec != null && basisSpec != "auto" && basisSpec != "content")
+                {
+                    basis = Outer(basisSpec) ?? basis;
+                }
+            }
+
+            double natural = contentMax + box + margins;
+            item.Basis = basis ?? natural;
+
+            // min-width:auto on a flex item = its narrowest content (capped by an explicit width)
+            double automaticMin = contentMin + box + margins;
+            if (width.HasValue) automaticMin = Math.Min(automaticMin, width.Value);
+            string overflow = GetStyle(styles, "overflow")?.Trim().ToLowerInvariant();
+            if (overflow == "hidden" || overflow == "auto" || overflow == "scroll" || overflow == "clip") automaticMin = box + margins;
+            item.MinSize = minWidth ?? automaticMin;
+
+            // Floats and inline-blocks shrink to fit: never wider than the container unless their content can't wrap
+            if (!flex && !width.HasValue) item.Basis = Math.Min(item.Basis, Math.Max(containerWidth, contentMin + box + margins));
+
+            if (item.MaxSize.HasValue) item.Basis = Math.Min(item.Basis, item.MaxSize.Value);
+            item.Basis = Math.Max(item.Basis, item.MinSize);
+
+            item.AlignEnd = IsFloatEnd(styles);
+            item.AutoMarginLeft = IsAuto(GetStyle(styles, "margin-left"));
+            item.AutoMarginRight = IsAuto(GetStyle(styles, "margin-right"));
+            return item;
+        }
+
+        // flex: none | auto | <grow> [<shrink>] [<basis>], then the longhands
+        private static void ParseFlex(Dictionary<string, string> styles, out double grow, out double shrink, out string basis)
+        {
+            grow = 0;
+            shrink = 1;
+            basis = null;
+
+            string flex = GetStyle(styles, "flex")?.Trim().ToLowerInvariant();
+            if (flex != null)
+            {
+                switch (flex)
+                {
+                    case "none": shrink = 0; break;
+                    case "auto": grow = 1; break;
+                    case "initial": break;
+                    default:
+                        var numbers = new List<double>();
+                        foreach (string token in CssParser.SplitWhitespaceTopLevel(flex))
+                        {
+                            double? number = ParseNumber(token);
+                            if (number.HasValue && numbers.Count < 2 && basis == null) numbers.Add(number.Value);
+                            else basis = token;
+                        }
+                        if (numbers.Count > 0) grow = numbers[0];
+                        if (numbers.Count > 1) shrink = numbers[1];
+                        // "flex: 1" means a basis of 0: free space is shared out evenly
+                        if (numbers.Count > 0 && basis == null) basis = "0";
+                        // "flex: 200px" means 1 1 200px
+                        if (numbers.Count == 0 && basis != null) grow = 1;
+                        break;
+                }
+            }
+
+            double? g = ParseNumber(GetStyle(styles, "flex-grow")?.Trim());
+            if (g.HasValue) grow = g.Value;
+            double? s = ParseNumber(GetStyle(styles, "flex-shrink")?.Trim());
+            if (s.HasValue) shrink = s.Value;
+            string b = GetStyle(styles, "flex-basis")?.Trim().ToLowerInvariant();
+            if (b != null) basis = b;
+
+            grow = Math.Max(0, grow);
+            shrink = Math.Max(0, shrink);
+        }
+
+        private static List<List<RowItem>> BreakIntoLines(List<RowItem> items, double width, double gap, bool wrap)
+        {
+            var lines = new List<List<RowItem>>();
+            if (!wrap)
+            {
+                lines.Add(items);
+                return lines;
+            }
+
+            var line = new List<RowItem>();
+            double used = 0;
+            foreach (RowItem item in items)
+            {
+                double needed = item.Basis + (line.Count > 0 ? gap : 0);
+                if (line.Count > 0 && used + needed > width + 0.5)
+                {
+                    lines.Add(line);
+                    line = new List<RowItem>();
+                    used = 0;
+                    needed = item.Basis;
+                }
+                line.Add(item);
+                used += needed;
+            }
+
+            if (line.Count > 0) lines.Add(line);
+            return lines;
+        }
+
+        // CSS flex: grow into free space by flex-grow, or shrink by flex-shrink x basis, never below the min size
+        private static void ResolveFlexibleLengths(List<RowItem> line, double width, double gap)
+        {
+            double free = width - gap * Math.Max(0, line.Count - 1) - line.Sum(i => i.Basis);
+            foreach (RowItem item in line) item.Width = item.Basis;
+
+            if (free > 0)
+            {
+                double totalGrow = line.Sum(i => i.Grow);
+                if (totalGrow > 0)
+                {
+                    // A total below 1 only hands out that fraction of the free space
+                    double share = free / Math.Max(1, totalGrow);
+                    foreach (RowItem item in line)
+                    {
+                        if (item.Grow <= 0) continue;
+                        item.Width = item.Basis + share * item.Grow;
+                        if (item.MaxSize.HasValue) item.Width = Math.Min(item.Width, Math.Max(item.MaxSize.Value, item.Basis));
+                        item.Flexible = true;
+                    }
+                }
+            }
+            else if (free < 0)
+            {
+                double scaled = line.Sum(i => i.Shrink * i.Basis);
+                if (scaled > 0)
+                {
+                    foreach (RowItem item in line)
+                    {
+                        item.Width = Math.Max(item.MinSize, item.Basis + free * item.Shrink * item.Basis / scaled);
+                    }
+                }
+            }
+
+            foreach (RowItem item in line) item.Width = Math.Max(1, item.Width);
+        }
+
+        private Table BuildRowTable(List<RowItem> line, double width, RowLayout layout, RenderContext ctx)
+        {
+            int n = line.Count;
+            double free = Math.Max(0, width - line.Sum(i => i.Width) - layout.ColumnGap * Math.Max(0, n - 1));
+            double lead = 0, trail = 0;
+            var before = new double[n];
+            var after = new double[n];
+            var between = new double[n];
+
+            if (free > 0.5)
+            {
+                int autoMargins = layout.Kind == RowKind.Flex ? line.Count(i => i.AutoMarginLeft) + line.Count(i => i.AutoMarginRight) : 0;
+                int firstEnd = line.FindIndex(i => i.AlignEnd);
+
+                if (autoMargins > 0)
+                {
+                    // margin-left:auto pushes an item (and those after it) to the far end
+                    double share = free / autoMargins;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (line[i].AutoMarginLeft) before[i] = share;
+                        if (line[i].AutoMarginRight) after[i] = share;
+                    }
+                }
+                else if (firstEnd >= 0)
+                {
+                    if (firstEnd == 0) lead = free;
+                    else between[firstEnd - 1] = free;
+                }
+                else
+                {
+                    string justify = layout.Justify ?? "flex-start";
+                    if (layout.Reverse && layout.Kind == RowKind.Flex)
+                    {
+                        // row-reverse starts at the right edge
+                        if (justify == "flex-start" || justify == "start" || justify == "normal") justify = "flex-end";
+                        else if (justify == "flex-end" || justify == "end") justify = "flex-start";
+                    }
+
+                    switch (justify)
+                    {
+                        case "flex-end":
+                        case "end":
+                        case "right":
+                            lead = free;
+                            break;
+                        case "center":
+                            lead = trail = free / 2;
+                            break;
+                        case "space-between":
+                            if (n == 1) trail = free;
+                            else for (int i = 0; i < n - 1; i++) between[i] = free / (n - 1);
+                            break;
+                        case "space-around":
+                            lead = trail = free / (2 * n);
+                            for (int i = 0; i < n - 1; i++) between[i] = free / n;
+                            break;
+                        case "space-evenly":
+                            lead = trail = free / (n + 1);
+                            for (int i = 0; i < n - 1; i++) between[i] = free / (n + 1);
+                            break;
+                        default:
+                            trail = free;
+                            break;
+                    }
+                }
+            }
+
+            var columns = new List<RowColumn>();
+            void Spacer(double w, bool star)
+            {
+                if (w >= 0.5) columns.Add(new RowColumn { Width = w, Star = star });
+            }
+
+            Spacer(lead, true);
+            for (int i = 0; i < n; i++)
+            {
+                Spacer(before[i], true);
+                columns.Add(new RowColumn { Width = line[i].Width, Star = line[i].Flexible, Item = line[i] });
+                Spacer(after[i], true);
+                if (i < n - 1)
+                {
+                    Spacer(layout.ColumnGap, false);
+                    Spacer(between[i], true);
+                }
+            }
+            Spacer(trail, true);
+
+            var table = new Table { CellSpacing = 0, Margin = new Thickness(0) };
+            AddColumns(table, columns.Select(c => (c.Width, c.Star)));
+
+            var row = new TableRow();
+            foreach (RowColumn column in columns)
+            {
+                var cell = new TableCell();
+                if (column.Item != null)
+                {
+                    RenderContext cellCtx = ctx.Derive();
+                    cellCtx.AvailableWidth = Math.Max(16, column.Width);
+                    RenderRowItem(column.Item.Node, cell.Blocks, cellCtx);
+                }
+                row.Cells.Add(cell);
+            }
+
+            var group = new TableRowGroup();
+            group.Rows.Add(row);
+            table.RowGroups.Add(group);
+            return table;
+        }
+
+        // WPF reads star values as percentages (see RenderTable), so the star columns are scaled to sum to 100
+        private static void AddColumns(Table table, IEnumerable<(double Width, bool Star)> columns)
+        {
+            var list = columns.ToList();
+            double starTotal = list.Where(c => c.Star).Sum(c => Math.Max(0.5, c.Width));
+            foreach (var column in list)
+            {
+                double w = Math.Max(0.5, column.Width);
+                table.Columns.Add(new TableColumn
+                {
+                    Width = column.Star && starTotal > 0 ? new GridLength(w * 100.0 / starTotal, GridUnitType.Star) : new GridLength(w)
+                });
+            }
+        }
+
+        // One item of a row: block items render as themselves, text and inline items become a block of their own
+        // sizedByRow: the row already gave the item its width, so the item's own width/max-width must not apply again
+        private void RenderRowItem(DomNode node, BlockCollection target, RenderContext ctx, bool sizedByRow = true)
+        {
+            RenderContext itemCtx = ctx.Derive();
+            itemCtx.RowItem = sizedByRow;
+
+            if (node.IsElement && IsBlockLevel(node))
+            {
+                RenderBlockElement(node, target, itemCtx);
+                return;
+            }
+
+            itemCtx.RowItem = false;
+            var paragraph = new Paragraph { Margin = new Thickness(0) };
+            if (node.IsElement)
+            {
+                // The item's box goes on the paragraph, so RenderInline must not add it again as spacing
+                Dictionary<string, string> styles = GetStyles(node);
+                ApplyBoxStyles(paragraph, styles, itemCtx);
+                ApplyBlockAlignment(paragraph, node, styles);
+                if (!sizedByRow) ApplyWidthConstraint(paragraph, styles, itemCtx);
+                Brush background = ParseBackground(styles);
+                if (background != null) paragraph.Background = background;
+                itemCtx.BlockifiedNode = node;
+            }
+
+            var state = new InlineState();
+            RenderInline(node, WrapInContextLink(paragraph.Inlines, itemCtx), itemCtx, state);
+            FlushParagraph(paragraph, state, target);
+        }
+
+        private void RenderGrid(RowLayout layout, BlockCollection target, RenderContext ctx)
+        {
+            double width = ctx.AvailableWidth;
+            double gap = layout.ColumnGap;
+            List<GridTrack> tracks = ParseGridTracks(layout.TemplateColumns, width, gap, ctx.FontSize);
+            int n = tracks.Count;
+            if (n <= 1)
+            {
+                // One column: plain block flow
+                foreach (DomNode item in layout.Items) RenderRowItem(item, target, ctx, sizedByRow: false);
+                return;
+            }
+
+            // Auto placement, row by row; an item that doesn't fit the rest of a row starts the next one
+            var rows = new List<List<(DomNode Node, int Column, int Span)>>();
+            int column = n;
+            foreach (DomNode item in layout.Items)
+            {
+                int span = Math.Min(n, ParseGridSpan(item.IsElement ? GetStyles(item) : EmptyStyles, n));
+                if (column + span > n)
+                {
+                    rows.Add(new List<(DomNode, int, int)>());
+                    column = 0;
+                }
+                rows[rows.Count - 1].Add((item, column, span));
+                column += span;
+            }
+
+            // Content sizes of single-column items size the auto tracks and keep fr tracks from crushing content
+            var minWidths = new double[n];
+            var maxWidths = new double[n];
+            foreach (var row in rows)
+            {
+                foreach (var placed in row)
+                {
+                    if (placed.Span != 1) continue;
+                    RowItem measured = MeasureRowItem(placed.Node, ctx, width, flex: false);
+                    minWidths[placed.Column] = Math.Max(minWidths[placed.Column], measured.MinSize);
+                    maxWidths[placed.Column] = Math.Max(maxWidths[placed.Column], measured.Basis);
+                }
+            }
+
+            double available = Math.Max(0, width - gap * (n - 1));
+            var widths = new double[n];
+            double used = 0, frTotal = 0, autoMin = 0, autoMax = 0;
+            for (int c = 0; c < n; c++)
+            {
+                GridTrack track = tracks[c];
+                if (track.Fixed >= 0) { widths[c] = track.Fixed; used += widths[c]; }
+                else if (track.Fr > 0) frTotal += track.Fr;
+                else { autoMin += minWidths[c]; autoMax += maxWidths[c]; }
+            }
+
+            double remaining = available - used;
+            double frSpace = Math.Max(0, remaining - autoMax);
+            for (int c = 0; c < n; c++)
+            {
+                GridTrack track = tracks[c];
+                if (!track.IsAuto) continue;
+                if (frSpace > 0 || (frTotal == 0 && remaining >= autoMax)) widths[c] = maxWidths[c];
+                else if (remaining <= autoMin || autoMax <= autoMin) widths[c] = minWidths[c];
+                else widths[c] = minWidths[c] + (maxWidths[c] - minWidths[c]) * (remaining - autoMin) / (autoMax - autoMin);
+            }
+
+            for (int c = 0; c < n; c++)
+            {
+                GridTrack track = tracks[c];
+                if (track.Fr <= 0) continue;
+                widths[c] = Math.Max(Math.Max(track.Min, minWidths[c]), frTotal > 0 ? frSpace * track.Fr / frTotal : 0);
+            }
+
+            // Columns: track, gap, track, gap, ... ; fr tracks stretch with the window
+            var columns = new List<(double Width, bool Star)>();
+            for (int c = 0; c < n; c++)
+            {
+                columns.Add((Math.Max(1, widths[c]), tracks[c].Fr > 0));
+                if (c < n - 1) columns.Add((Math.Max(0.5, gap), false));
+            }
+
+            var table = new Table { CellSpacing = 0, Margin = new Thickness(0) };
+            AddColumns(table, columns);
+            var group = new TableRowGroup();
+
+            for (int r = 0; r < rows.Count; r++)
+            {
+                var tableRow = new TableRow();
+                double bottom = r < rows.Count - 1 ? layout.RowGap : 0;
+                int position = 0;
+
+                foreach (var placed in rows[r])
+                {
+                    while (position < placed.Column)
+                    {
+                        tableRow.Cells.Add(new TableCell { Padding = new Thickness(0, 0, 0, bottom) });
+                        if (position < n - 1) tableRow.Cells.Add(new TableCell());
+                        position++;
+                    }
+
+                    var cell = new TableCell { ColumnSpan = placed.Span * 2 - 1, Padding = new Thickness(0, 0, 0, bottom) };
+                    double cellWidth = gap * (placed.Span - 1);
+                    for (int c = placed.Column; c < placed.Column + placed.Span; c++) cellWidth += widths[c];
+
+                    RenderContext cellCtx = ctx.Derive();
+                    cellCtx.AvailableWidth = Math.Max(16, cellWidth);
+                    RenderRowItem(placed.Node, cell.Blocks, cellCtx);
+                    tableRow.Cells.Add(cell);
+
+                    position += placed.Span;
+                    if (position < n) tableRow.Cells.Add(new TableCell());
+                }
+
+                group.Rows.Add(tableRow);
+            }
+
+            table.RowGroups.Add(group);
+            target.Add(table);
+        }
+
+        // grid-template-columns: lengths, %, fr, auto, minmax(), repeat(N | auto-fill | auto-fit, ...), [line names]
+        private static List<GridTrack> ParseGridTracks(string template, double width, double gap, double em)
+        {
+            var tracks = new List<GridTrack>();
+            string cleaned = Regex.Replace(template ?? string.Empty, @"\[[^\]]*\]", " ");
+
+            foreach (string token in CssParser.SplitWhitespaceTopLevel(cleaned))
+            {
+                string lower = token.ToLowerInvariant();
+                if (lower.StartsWith("repeat(") && lower.EndsWith(")"))
+                {
+                    List<string> args = CssParser.SplitTopLevel(lower.Substring(7, lower.Length - 8), ',');
+                    if (args.Count < 2) continue;
+
+                    List<GridTrack> pattern = CssParser.SplitWhitespaceTopLevel(args[1]).Select(t => ParseGridTrack(t, width, em)).ToList();
+                    if (pattern.Count == 0) continue;
+
+                    string count = args[0].Trim();
+                    int times;
+                    if (count == "auto-fill" || count == "auto-fit")
+                    {
+                        // As many tracks as fit at their minimum size
+                        double patternMin = pattern.Sum(t => t.Fixed >= 0 ? t.Fixed : Math.Max(t.Min, 1));
+                        double step = patternMin + gap * pattern.Count;
+                        times = step > 1 ? Math.Max(1, (int)Math.Floor((width + gap) / step)) : 1;
+                    }
+                    else if (!int.TryParse(count, out times))
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < Math.Min(times, 24); i++) tracks.AddRange(pattern.Select(CloneTrack));
+                }
+                else
+                {
+                    tracks.Add(ParseGridTrack(lower, width, em));
+                }
+
+                if (tracks.Count >= 24) break;
+            }
+
+            return tracks.Take(24).ToList();
+        }
+
+        private static GridTrack CloneTrack(GridTrack t) => new GridTrack { Fixed = t.Fixed, Fr = t.Fr, Min = t.Min };
+
+        private static GridTrack ParseGridTrack(string token, double width, double em)
+        {
+            token = token.Trim();
+            if (token.EndsWith("fr"))
+            {
+                double? fr = ParseNumber(token.Substring(0, token.Length - 2));
+                return new GridTrack { Fr = fr.HasValue && fr.Value > 0 ? fr.Value : 1 };
+            }
+
+            if (token.StartsWith("minmax(") && token.EndsWith(")"))
+            {
+                List<string> parts = CssParser.SplitTopLevel(token.Substring(7, token.Length - 8), ',');
+                if (parts.Count == 2)
+                {
+                    GridTrack max = ParseGridTrack(parts[1], width, em);
+                    double min = ParseBoxLength(parts[0].Trim(), em, width) ?? 0;
+                    if (max.Fr > 0) return new GridTrack { Fr = max.Fr, Min = min };
+                    if (max.Fixed >= 0) return new GridTrack { Fixed = Math.Max(min, max.Fixed) };
+                    return new GridTrack { Min = min };
+                }
+            }
+
+            if (token.StartsWith("fit-content(")) return new GridTrack();
+
+            double? length = ParseBoxLength(token, em, width);
+            return length.HasValue ? new GridTrack { Fixed = length.Value } : new GridTrack();
+        }
+
+        // grid-column: span N | <start> / <end> | <start> / span N
+        private static int ParseGridSpan(Dictionary<string, string> styles, int trackCount)
+        {
+            string value = GetStyle(styles, "grid-column");
+            if (value == null)
+            {
+                string start = GetStyle(styles, "grid-column-start");
+                string end = GetStyle(styles, "grid-column-end");
+                if (start == null && end == null) return 1;
+                value = (start ?? "auto") + " / " + (end ?? "auto");
+            }
+
+            value = value.Trim().ToLowerInvariant();
+            string[] parts = value.Split('/');
+
+            int Span(string part)
+            {
+                part = part.Trim();
+                return part.StartsWith("span ") && int.TryParse(part.Substring(5).Trim(), out int s) && s > 0 ? s : 0;
+            }
+
+            if (parts.Length == 1) return Math.Max(1, Span(parts[0]));
+
+            int endSpan = Span(parts[1]);
+            if (endSpan > 0) return endSpan;
+            int startSpan = Span(parts[0]);
+            if (startSpan > 0) return startSpan;
+
+            if (int.TryParse(parts[0].Trim(), out int a) && int.TryParse(parts[1].Trim(), out int b))
+            {
+                if (a < 0) a = trackCount + 2 + a;
+                if (b < 0) b = trackCount + 2 + b;
+                return Math.Max(1, Math.Abs(b - a));
+            }
+
+            return 1;
+        }
+
+        // Min and max width of a row container, for table and row measurement
+        private void MeasureRow(RowLayout layout, double fontSize, bool bold, bool preformatted, LineMeasure measure, int depth)
+        {
+            double minSum = 0, minMax = 0, maxSum = 0, widestMax = 0;
+            int count = 0;
+
+            foreach (DomNode item in layout.Items)
+            {
+                var itemMeasure = new LineMeasure();
+                MeasureNode(item, fontSize, bold, preformatted, itemMeasure, depth + 1);
+                itemMeasure.EndLine();
+
+                double box = HorizontalBox(item.IsElement ? GetStyles(item) : EmptyStyles, fontSize, includeMargins: true);
+                double min = itemMeasure.Min + box;
+                double max = Math.Max(itemMeasure.Max, itemMeasure.Min) + box;
+
+                minSum += min;
+                minMax = Math.Max(minMax, min);
+                maxSum += max;
+                widestMax = Math.Max(widestMax, max);
+                count++;
+            }
+
+            if (count == 0) return;
+
+            double rowMin, rowMax;
+            if (layout.Kind == RowKind.Column)
+            {
+                rowMin = minMax;
+                rowMax = widestMax;
+            }
+            else if (layout.Kind == RowKind.Grid)
+            {
+                int columns = Math.Max(1, Math.Min(count, ParseGridTracks(layout.TemplateColumns, _viewportWidth, layout.ColumnGap, fontSize).Count));
+                rowMin = minMax * columns + layout.ColumnGap * (columns - 1);
+                rowMax = widestMax * columns + layout.ColumnGap * (columns - 1);
+            }
+            else
+            {
+                double gaps = layout.ColumnGap * (count - 1);
+                rowMax = maxSum + gaps;
+                rowMin = layout.Wrap ? minMax : minSum + gaps;
+            }
+
+            measure.EndLine();
+            measure.Min = Math.Max(measure.Min, rowMin);
+            measure.Max = Math.Max(measure.Max, rowMax);
+        }
+
+        // Horizontal padding + border (and margins if asked) of an element
+        private static double HorizontalBox(Dictionary<string, string> styles, double em, bool includeMargins)
+        {
+            if (styles == null || styles.Count == 0) return 0;
+
+            Thickness padding = new Thickness(0);
+            ReadSides(styles, "padding-", em, ref padding);
+            double total = Horizontal(padding);
+
+            if (ReadBorder(styles, out Thickness border, out _)) total += Horizontal(border);
+
+            if (includeMargins)
+            {
+                Thickness margin = new Thickness(0);
+                ReadSides(styles, "margin-", em, ref margin);
+                total += Horizontal(margin);
+            }
+
+            return total;
+        }
+
+        #endregion
+
+        #region Block widths (width, max-width, margin: auto)
+
+        private static bool IsAuto(string value) => value != null && value.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase);
+
+        // A length that may be a percentage of the containing block's width; auto, none and unknowns are null
+        private static double? ParseBoxLength(string value, double em, double containerWidth)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            value = value.Trim();
+            if (TryParsePercent(value, out double percent)) return containerWidth * percent / 100.0;
+
+            double? length = ParseCssLength(value, em, allowPercent: false);
+            return length.HasValue && length.Value >= 0 ? length : null;
+        }
+
+        // WPF blocks always fill their container, so a narrower CSS width becomes extra margin:
+        // split between both sides for margin: 0 auto (or inside <center>), otherwise on the right.
+        // Must run after ApplyBoxStyles (it builds on the margins, padding and border already set).
+        private static bool ApplyWidthConstraint(Block block, Dictionary<string, string> styles, RenderContext ctx)
+        {
+            if (styles == null || styles.Count == 0) return false;
+
+            double container = ctx.AvailableWidth;
+            double em = ctx.FontSize;
+            double? width = ParseBoxLength(GetStyle(styles, "width"), em, container);
+            double? maxWidth = ParseBoxLength(GetStyle(styles, "max-width"), em, container);
+            if (!width.HasValue && !maxWidth.HasValue) return false;
+
+            double? minWidth = ParseBoxLength(GetStyle(styles, "min-width"), em, container);
+            bool borderBox = string.Equals(GetStyle(styles, "box-sizing")?.Trim(), "border-box", StringComparison.OrdinalIgnoreCase);
+            double box = Horizontal(block.Padding) + Horizontal(block.BorderThickness);
+            double Outer(double v) => borderBox ? Math.Max(v, box) : v + box;
+
+            double outer = width.HasValue ? Outer(width.Value) : double.MaxValue;
+            if (maxWidth.HasValue) outer = Math.Min(outer, Outer(maxWidth.Value));
+            if (minWidth.HasValue) outer = Math.Max(outer, Outer(minWidth.Value));
+
+            Thickness margin = block.Margin;
+            double leftover = container - Horizontal(margin) - outer;
+            if (leftover < 1) return false;
+
+            bool autoLeft = IsAuto(GetStyle(styles, "margin-left"));
+            bool autoRight = IsAuto(GetStyle(styles, "margin-right"));
+            if ((autoLeft && autoRight) || (!autoLeft && !autoRight && ctx.CenterBlocks))
+            {
+                margin = new Thickness(margin.Left + leftover / 2, margin.Top, margin.Right + leftover / 2, margin.Bottom);
+            }
+            else if (autoLeft)
+            {
+                margin = new Thickness(margin.Left + leftover, margin.Top, margin.Right, margin.Bottom);
+            }
+            else
+            {
+                margin = new Thickness(margin.Left, margin.Top, margin.Right + leftover, margin.Bottom);
+            }
+
+            block.Margin = margin;
+            return true;
+        }
+
+        #endregion
 
         #region Content measurement (for table column widths)
 
@@ -899,6 +1941,26 @@ namespace HomeNet.Parsing
                         measure.Max = Math.Max(measure.Max, rowMax);
                     }
                     return;
+            }
+
+            RowLayout rowLayout = GetRowLayout(node, styles);
+            if (rowLayout != null)
+            {
+                MeasureRow(rowLayout, size, childBold, childPre, measure, depth);
+                return;
+            }
+
+            string display = GetDisplay(styles);
+            if (display != null && display != "inline" && InlineLevelDisplays.Contains(display) && IsBlockLevel(node))
+            {
+                // An inline-block holding blocks sits on the line as one box
+                var boxMeasure = new LineMeasure();
+                foreach (DomNode child in node.Children) MeasureNode(child, size, childBold, childPre, boxMeasure, depth + 1);
+                boxMeasure.EndLine();
+                double extra = HorizontalBox(styles, size, includeMargins: true);
+                measure.Line += Math.Max(boxMeasure.Max, boxMeasure.Min) + extra;
+                measure.Min = Math.Max(measure.Min, boxMeasure.Min + extra);
+                return;
             }
 
             bool block = IsBlockLevel(node);
@@ -1109,6 +2171,15 @@ namespace HomeNet.Parsing
                 case "center":
                 case "caption":
                     block.TextAlignment = TextAlignment.Center;
+                    return true;
+
+                case "ul":
+                case "ol":
+                case "menu":
+                case "dir":
+                    // Only reached when the list is laid out as a row or a line of inline items
+                    block.Margin = new Thickness(0, ctx.ListDepth == 0 ? em : 0, 0, ctx.ListDepth == 0 ? em : 0);
+                    block.Padding = new Thickness(40, 0, 0, 0);
                     return true;
 
                 case "dd":
@@ -1461,7 +2532,22 @@ namespace HomeNet.Parsing
                     break;
             }
 
-            ApplyTextStyles(span, GetStyles(node), childCtx);
+            Dictionary<string, string> spanStyles = GetStyles(node);
+            ApplyTextStyles(span, spanStyles, childCtx);
+
+            // Horizontal margin, border and padding of an inline box take room on the line (menu links, buttons, badges)
+            double spaceBefore = 0, spaceAfter = 0;
+            if (spanStyles.Count > 0 && !ReferenceEquals(ctx.BlockifiedNode, node))
+            {
+                Thickness margin = new Thickness(0), padding = new Thickness(0);
+                ReadSides(spanStyles, "margin-", childCtx.FontSize, ref margin);
+                ReadSides(spanStyles, "padding-", childCtx.FontSize, ref padding);
+                ReadBorder(spanStyles, out Thickness border, out _);
+                spaceBefore = margin.Left + padding.Left + border.Left;
+                spaceAfter = margin.Right + padding.Right + border.Right;
+            }
+            childCtx.BlockifiedNode = null;
+            if (spaceBefore >= 1) span.Inlines.Add(CreateInlineSpacer(spaceBefore));
 
             string title = node.GetAttribute("title");
             if (!string.IsNullOrWhiteSpace(title))
@@ -1487,10 +2573,22 @@ namespace HomeNet.Parsing
                 span.Inlines.Add(new Run("”"));
             }
 
+            if (spaceAfter >= 1 && span.Inlines.Count > (spaceBefore >= 1 ? 1 : 0)) span.Inlines.Add(CreateInlineSpacer(spaceAfter));
+            if (spaceBefore >= 1 && span.Inlines.Count == 1) span.Inlines.Clear(); // nothing but the spacer
+
             if (span.Inlines.Count > 0)
             {
                 target.Add(span);
             }
+        }
+
+        // Fixed horizontal room on a line (an inline box's margin + border + padding)
+        private static InlineUIContainer CreateInlineSpacer(double width)
+        {
+            return new InlineUIContainer(new Border { Width = Math.Min(width, 200), Height = 1 })
+            {
+                BaselineAlignment = BaselineAlignment.Bottom
+            };
         }
 
         // Collapses whitespace like a browser: runs of spaces/newlines become one space, and a space is dropped
@@ -2135,10 +3233,18 @@ namespace HomeNet.Parsing
         private bool IsBlockLevel(DomNode node)
         {
             if (!node.IsElement || AtomicInlineTags.Contains(node.TagName)) return false;
-            if (BlockTags.Contains(node.TagName)) return true;
 
-            string display = GetStyle(GetStyles(node), "display");
-            if (display != null && BlockDisplayValues.Contains(display.ToLowerInvariant())) return true;
+            string display = GetDisplay(GetStyles(node));
+
+            // CSS can turn a block tag into an inline box (li { display: inline-block } menus); only blocks inside it
+            // still force block layout. Table parts keep their structure.
+            if (display != null && InlineLevelDisplays.Contains(display) && !NonRowTags.Contains(node.TagName) && GetFloat(GetStyles(node)) == null)
+            {
+                return HasBlockDescendant(node);
+            }
+
+            if (BlockTags.Contains(node.TagName)) return true;
+            if (display != null && BlockDisplayValues.Contains(display)) return true;
 
             // An inline element wrapping blocks (e.g. <a><div>..</div></a>) has to be laid out as a block
             return HasBlockDescendant(node);
@@ -2578,6 +3684,16 @@ namespace HomeNet.Parsing
                 case "pt": return number.Value * 96.0 / 72.0;
                 case "em": return number.Value * emBase;
                 case "rem": return number.Value * (t_remBase > 0 ? t_remBase : BaseFontSize);
+                case "vw":
+                case "vmax":
+                    return number.Value * (t_viewportWidth > 0 ? t_viewportWidth : FallbackViewportWidth) / 100.0;
+                case "vh":
+                case "vmin":
+                    // The renderer only knows the viewer's width; a 16:10 window is the usual shape
+                    return number.Value * (t_viewportWidth > 0 ? t_viewportWidth : FallbackViewportWidth) * 0.625 / 100.0;
+                case "ch":
+                case "ex":
+                    return number.Value * emBase * 0.5;
                 case "%": return allowPercent ? number.Value * emBase / 100.0 : (double?)null;
                 default: return number.Value;
             }
@@ -2818,6 +3934,9 @@ namespace HomeNet.Parsing
             public int Depth;
             public int ListDepth;
             public string TextTransform; // uppercase, lowercase, capitalize or null
+            public bool RowItem;          // the element being rendered is a flex/grid/float item (its width is already applied)
+            public bool CenterBlocks;     // inside <center> or align=center: narrower blocks and tables are centred
+            public DomNode BlockifiedNode; // inline element rendered as a row item: its box is on the paragraph already
 
             public RenderContext Derive()
             {
