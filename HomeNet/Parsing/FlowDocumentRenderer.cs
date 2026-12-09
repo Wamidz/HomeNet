@@ -45,6 +45,10 @@ namespace HomeNet.Parsing
     public class FlowDocumentRenderer
     {
         private const double BaseFontSize = 16;
+
+        // What 1rem means for the page being rendered: the <html> element's computed font size (CSS spec).
+        // Set at the start of Render; rendering only happens on the UI thread, so a thread-static is enough.
+        [ThreadStatic] private static double t_remBase;
         private const int MaxRenderDepth = 150;
         // Only used when the caller doesn't pass the real viewer size
         private const double FallbackViewportWidth = 1000;
@@ -156,13 +160,14 @@ namespace HomeNet.Parsing
             Brush pageForeground = ParseCssColor(GetStyle(bodyStyles, "color")) ?? ParseCssColor(GetStyle(htmlStyles, "color")) ?? ParseCssColor(body.GetAttribute("text"));
             if (pageForeground != null) flowDoc.Foreground = pageForeground;
 
-            string fontSize = GetStyle(bodyStyles, "font-size") ?? GetStyle(htmlStyles, "font-size");
-            double? parsedSize = ParseFontSize(fontSize, BaseFontSize);
-            if (parsedSize.HasValue)
-            {
-                rootCtx.FontSize = parsedSize.Value;
-                flowDoc.FontSize = parsedSize.Value;
-            }
+            // Font sizes cascade html -> body: html is relative to the 16px default, body to html, and rem to html.
+            // (Sites like wikipedia.org set html to 62.5% and size everything in rem; treating rem as 16px made them 1.6x too big.)
+            t_remBase = BaseFontSize;
+            double htmlFontSize = ParseFontSize(GetStyle(htmlStyles, "font-size"), BaseFontSize) ?? BaseFontSize;
+            t_remBase = htmlFontSize;
+            double bodyFontSize = ParseFontSize(GetStyle(bodyStyles, "font-size"), htmlFontSize) ?? htmlFontSize;
+            rootCtx.FontSize = bodyFontSize;
+            flowDoc.FontSize = bodyFontSize;
 
             FontFamily family = ParseFontFamily(GetStyle(bodyStyles, "font-family") ?? GetStyle(htmlStyles, "font-family"));
             if (family != null) flowDoc.FontFamily = family;
@@ -2572,7 +2577,7 @@ namespace HomeNet.Parsing
             {
                 case "pt": return number.Value * 96.0 / 72.0;
                 case "em": return number.Value * emBase;
-                case "rem": return number.Value * BaseFontSize;
+                case "rem": return number.Value * (t_remBase > 0 ? t_remBase : BaseFontSize);
                 case "%": return allowPercent ? number.Value * emBase / 100.0 : (double?)null;
                 default: return number.Value;
             }
