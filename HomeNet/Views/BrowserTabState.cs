@@ -1,5 +1,6 @@
 ﻿using System.Collections.Generic;
 using System.ComponentModel;
+using System.Windows.Controls;
 using System.Windows.Documents;
 
 namespace HomeNet.Views
@@ -9,6 +10,9 @@ namespace HomeNet.Views
         public string Url { get; set; }
         public string Method { get; set; } = "GET"; // "GET" or "POST"
         public Dictionary<string, string> PostData { get; set; } // Stores form data for POST history
+
+        // The sidebar node this history entry was rendered into, so Back/Forward restore the right tree position
+        public TreeViewItem Node { get; set; }
     }
 
     public class BrowserTabState : INotifyPropertyChanged
@@ -42,6 +46,11 @@ namespace HomeNet.Views
         // Added history stack and index required by tab navigation
         public List<HistoryEntry> History { get; set; } = new List<HistoryEntry>();
         public int HistoryIndex { get; set; } = -1;
+
+        // Sidebar tree: the tab's own root node, and the node of the page currently on screen.
+        // Links clicked on the current page nest under CurrentNode.
+        public TreeViewItem RootNode { get; set; }
+        public TreeViewItem CurrentNode { get; set; }
 
         // PropertyChanged implementation
         public event PropertyChangedEventHandler PropertyChanged;

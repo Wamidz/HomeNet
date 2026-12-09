@@ -2,6 +2,7 @@
 using HomeNet.Parsing;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
@@ -9,16 +10,29 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace HomeNet.Views
 {
     public partial class MainWindow : Window
     {
         private ScrollViewer _cachedScrollViewer = null;
+        private TreeViewItem _sessionRoot;
+        private const string HomeMenuUrl = "HomeMenu";
+        private const int MaxTreeHeaderLength = 34;
+        private const double SiteMapSidebarWidth = 460;
+
+        // Set while the code moves the tree selection, so it isn't mistaken for a user click
+        private bool _suppressTreeSelection;
+        private bool _siteMapMode;
+        private bool _siteMapRefreshQueued;
+        private double _sidebarWidthBeforeMap = 220;
 
         public MainWindow()
         {
             InitializeComponent();
+            InitializeSidebarTree();
+            siteMapView.NodeClicked += ActivateSidebarNode;
             Loaded += MainWindow_Loaded;
         }
 
@@ -54,6 +68,241 @@ namespace HomeNet.Views
             }
         }
 
+        private void InitializeSidebarTree()
+        {
+            _sessionRoot = new TreeViewItem { Header = "🌐 Active Session", IsExpanded = true };
+            sidebarTreeView.Items.Add(_sessionRoot);
+        }
+
+        // Creates the tab's root node. A tab opened from a link (middle-click) nests under the page it was opened from.
+        private void RegisterTabInSidebar(BrowserTabState tabState, string initialUrl, string title, TreeViewItem parentNode = null)
+        {
+            var tabNode = new TreeViewItem
+            {
+                Tag = new PageNodeContext { Url = initialUrl, TabState = tabState },
+                IsExpanded = true
+            };
+            SetNodeHeader(tabNode, title, initialUrl);
+
+            var container = parentNode ?? _sessionRoot;
+            container.Items.Add(tabNode);
+
+            tabState.RootNode = tabNode;
+            SetCurrentNode(tabState, tabNode);
+        }
+
+        // Returns the existing child of parentNode for this URL (same tab), or creates one. Prevents duplicate nodes.
+        private TreeViewItem GetOrAddChildNode(TreeViewItem parentNode, BrowserTabState tabState, string childUrl, string childTitle, bool allowReuse = true)
+        {
+            if (allowReuse)
+            {
+                string key = NormalizeUrlForTree(childUrl);
+                foreach (var existing in parentNode.Items.OfType<TreeViewItem>())
+                {
+                    if (existing.Tag is PageNodeContext ctx && ctx.TabState == tabState &&
+                        existing != tabState.RootNode &&
+                        NormalizeUrlForTree(ctx.Url) == key)
+                    {
+                        SetNodeHeader(existing, childTitle, childUrl);
+                        return existing;
+                    }
+                }
+            }
+
+            var childNode = new TreeViewItem
+            {
+                Tag = new PageNodeContext { Url = childUrl, TabState = tabState }
+            };
+            SetNodeHeader(childNode, childTitle, childUrl);
+
+            parentNode.Items.Add(childNode);
+            ScheduleSiteMapRefresh();
+            return childNode;
+        }
+
+        // Short header for a compact tree; the full title and URL go in the tooltip and in PageNodeContext
+        private static void SetNodeHeader(TreeViewItem node, string title, string url)
+        {
+            string fullTitle = string.IsNullOrWhiteSpace(title) ? (url ?? string.Empty) : title.Trim();
+
+            node.Header = fullTitle.Length > MaxTreeHeaderLength
+                ? fullTitle.Substring(0, MaxTreeHeaderLength - 1) + "…"
+                : fullTitle;
+
+            node.ToolTip = string.IsNullOrEmpty(url) || url == HomeMenuUrl || url == fullTitle
+                ? fullTitle
+                : fullTitle + "\n" + url;
+
+            if (node.Tag is PageNodeContext ctx)
+            {
+                ctx.Title = fullTitle;
+                if (!string.IsNullOrEmpty(url))
+                {
+                    ctx.Url = url;
+                }
+            }
+        }
+
+        // Records which page a tab is showing; for the active tab, the sidebar follows it
+        private void SetCurrentNode(BrowserTabState tab, TreeViewItem node)
+        {
+            if (tab == null) return;
+            tab.CurrentNode = node;
+
+            if (tab == ActiveTab)
+            {
+                FocusTreeOnNode(node);
+            }
+            else
+            {
+                ScheduleSiteMapRefresh();
+            }
+        }
+
+        // Expands only the branch leading to the current page (plus that page's own links) and collapses the rest
+        private void FocusTreeOnNode(TreeViewItem current)
+        {
+            if (current == null) return;
+
+            var path = new HashSet<TreeViewItem>();
+            for (var n = current; n != null; n = n.Parent as TreeViewItem)
+            {
+                path.Add(n);
+            }
+
+            _suppressTreeSelection = true;
+            try
+            {
+                _sessionRoot.IsExpanded = true;
+                ApplyTreeFocus(_sessionRoot, path, current);
+                current.IsSelected = true;
+            }
+            finally
+            {
+                _suppressTreeSelection = false;
+            }
+
+            Dispatcher.BeginInvoke(new Action(() => current.BringIntoView()), DispatcherPriority.Background);
+            ScheduleSiteMapRefresh();
+        }
+
+        private static void ApplyTreeFocus(TreeViewItem node, HashSet<TreeViewItem> path, TreeViewItem current)
+        {
+            foreach (var child in node.Items.OfType<TreeViewItem>())
+            {
+                child.IsExpanded = path.Contains(child);
+                child.FontWeight = child == current ? FontWeights.Bold : FontWeights.Normal;
+                ApplyTreeFocus(child, path, current);
+            }
+        }
+
+        // Coalesces many tree changes into one 2D map redraw
+        private void ScheduleSiteMapRefresh()
+        {
+            if (!_siteMapMode || _siteMapRefreshQueued) return;
+
+            _siteMapRefreshQueued = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                _siteMapRefreshQueued = false;
+                if (_siteMapMode)
+                {
+                    siteMapView.Render(_sessionRoot, ActiveTab?.CurrentNode);
+                }
+            }), DispatcherPriority.Background);
+        }
+
+        private void ToggleSiteMap_Click(object sender, RoutedEventArgs e)
+        {
+            _siteMapMode = !_siteMapMode;
+
+            if (_siteMapMode)
+            {
+                if (SidebarColumn.Width.Value > 0)
+                {
+                    _sidebarWidthBeforeMap = SidebarColumn.Width.Value;
+                }
+                SidebarColumn.Width = new GridLength(Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth));
+
+                sidebarTreeView.Visibility = Visibility.Collapsed;
+                siteMapView.Visibility = Visibility.Visible;
+                siteMapToggleButton.Content = "☰";
+                siteMapToggleButton.ToolTip = "Show tree view";
+                siteMapView.Render(_sessionRoot, ActiveTab?.CurrentNode);
+            }
+            else
+            {
+                SidebarColumn.Width = new GridLength(_sidebarWidthBeforeMap);
+
+                siteMapView.Visibility = Visibility.Collapsed;
+                sidebarTreeView.Visibility = Visibility.Visible;
+                siteMapToggleButton.Content = "🗺";
+                siteMapToggleButton.ToolTip = "Show 2D map";
+
+                if (ActiveTab?.CurrentNode != null)
+                {
+                    FocusTreeOnNode(ActiveTab.CurrentNode);
+                }
+            }
+        }
+
+        private static string NormalizeUrlForTree(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return string.Empty;
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                // Ignore #fragments and trailing slashes so "site.com/" and "site.com" share one node
+                return uri.GetLeftPart(UriPartial.Query).TrimEnd('/').ToLowerInvariant();
+            }
+            return url.TrimEnd('/').ToLowerInvariant();
+        }
+
+        // Resolves a link href against the page it was clicked on.
+        private static string ResolveLinkUrl(string href, string basePageUrl)
+        {
+            if (string.IsNullOrEmpty(href) ||
+                href.StartsWith("#") ||
+                href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (href.StartsWith("//"))
+            {
+                href = "https:" + href;
+            }
+
+            if (Uri.TryCreate(href, UriKind.Absolute, out Uri absoluteUri))
+            {
+                return absoluteUri.ToString();
+            }
+
+            if (Uri.TryCreate(basePageUrl, UriKind.Absolute, out Uri baseUri) &&
+                Uri.TryCreate(baseUri, href, out Uri combinedUri))
+            {
+                return combinedUri.ToString();
+            }
+
+            return null;
+        }
+
+        // Moves root nodes of other (still open) tabs out of a subtree that is about to be removed.
+        private void RehomeForeignTabRoots(TreeViewItem node, BrowserTabState closingTab)
+        {
+            foreach (var child in node.Items.OfType<TreeViewItem>().ToList())
+            {
+                if (child.Tag is PageNodeContext ctx && ctx.TabState != closingTab && ctx.TabState?.RootNode == child)
+                {
+                    node.Items.Remove(child);
+                    _sessionRoot.Items.Add(child);
+                }
+                else
+                {
+                    RehomeForeignTabRoots(child, closingTab);
+                }
+            }
+        }
+
         private void newTabButton_Click(object sender, RoutedEventArgs e)
         {
             CreateNewTabWithHomeMenu();
@@ -76,6 +325,15 @@ namespace HomeNet.Views
             }
         }
 
+        private void Border_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton == MouseButton.Middle && sender is Border border && border.TemplatedParent is TabItem tabItem)
+            {
+                CloseTab(tabItem);
+                e.Handled = true;
+            }
+        }
+
         private void CloseTab(TabItem tabItem)
         {
             int index = browserTabControl.Items.IndexOf(tabItem);
@@ -85,6 +343,17 @@ namespace HomeNet.Views
                 {
                     tabState.Cts?.Cancel(); // Cancel any background HTTP requests
                     tabState.Cts?.Dispose();
+
+                    if (tabState.RootNode != null)
+                    {
+                        RehomeForeignTabRoots(tabState.RootNode, tabState);
+                        (tabState.RootNode.Parent as ItemsControl)?.Items.Remove(tabState.RootNode);
+                    }
+
+                    tabState.RootNode = null;
+                    tabState.CurrentNode = null;
+                    tabState.History.Clear();
+                    ScheduleSiteMapRefresh();
                 }
 
                 InvalidateScrollViewerCache();
@@ -105,16 +374,113 @@ namespace HomeNet.Views
             }
         }
 
-        private void UpdateCurrentTabContent(string htmlContent, string url, BrowserTabState targetTab = null)
+        private TabItem CreateNewTab(string initialUrl, string headerTitle = "New Tab", TreeViewItem parentNode = null)
         {
-            var tab = targetTab ?? ActiveTab;
-            if (tab == null) return;
+            var tabState = new BrowserTabState
+            {
+                Title = headerTitle
+            };
 
+            var tabItem = new TabItem
+            {
+                Header = headerTitle,
+                Tag = tabState
+            };
+
+            var viewer = new FlowDocumentScrollViewer
+            {
+                Document = tabState.Document
+            };
+            viewer.PreviewMouseWheel += documentViewer_PreviewMouseWheel;
+            viewer.PreviewMouseDown += DocumentViewer_PreviewMouseDown;
+
+            tabItem.Content = viewer;
+            browserTabControl.Items.Add(tabItem);
+            browserTabControl.SelectedItem = tabItem;
+
+            RegisterTabInSidebar(tabState, initialUrl, headerTitle, parentNode);
+
+            // Automatically focus the search bar and highlight text for typing
+            searchBar.Focus();
+            searchBar.SelectAll();
+
+            _ = LoadPageAsync(initialUrl, null, "GET", false, tabState);
+            return tabItem;
+        }
+
+        private void DocumentViewer_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton == MouseButton.Middle)
+            {
+                DependencyObject current = e.OriginalSource as DependencyObject;
+                Hyperlink targetLink = null;
+
+                while (current != null)
+                {
+                    if (current is Hyperlink link)
+                    {
+                        targetLink = link;
+                        break;
+                    }
+
+                    // Safely traverse up whether it's a visual or content element
+                    if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
+                    {
+                        current = VisualTreeHelper.GetParent(current);
+                    }
+                    else if (current is FrameworkContentElement fce)
+                    {
+                        current = fce.Parent;
+                    }
+                    else if (current is FrameworkElement fe)
+                    {
+                        current = fe.Parent;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                if (targetLink != null)
+                {
+                    string url = string.Empty;
+
+                    if (targetLink.NavigateUri != null)
+                    {
+                        url = targetLink.NavigateUri.ToString();
+                    }
+                    else if (targetLink.CommandParameter is string cmdParam)
+                    {
+                        url = cmdParam;
+                    }
+
+                    // Capture the source tab and page BEFORE CreateNewTab switches the active tab
+                    var sourceTab = ActiveTab;
+                    string resolvedUrl = ResolveLinkUrl(url, sourceTab?.CurrentUrl);
+
+                    if (resolvedUrl != null)
+                    {
+                        CreateNewTab(resolvedUrl, resolvedUrl, sourceTab?.CurrentNode);
+                        e.Handled = true;
+                    }
+                }
+            }
+        }
+
+        private string GetPageTitle(string htmlContent, string url)
+        {
             string pageTitle = ExtractHtmlTitle(htmlContent);
             if (string.IsNullOrWhiteSpace(pageTitle) || pageTitle.Contains("System.Windows"))
             {
                 pageTitle = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : "Webpage";
             }
+            return System.Net.WebUtility.HtmlDecode(pageTitle);
+        }
+
+        private void UpdateCurrentTabContent(string pageTitle, string url, BrowserTabState tab, TreeViewItem pageNode)
+        {
+            if (tab == null) return;
 
             tab.Title = pageTitle;
             tab.CurrentUrl = url;
@@ -122,6 +488,13 @@ namespace HomeNet.Views
             if (browserTabControl.SelectedItem is TabItem selectedTabItem && selectedTabItem.Tag == tab)
             {
                 selectedTabItem.Header = pageTitle.Length > 20 ? pageTitle.Substring(0, 17) + "..." : pageTitle;
+            }
+
+            // Only the node for this page gets renamed; the tab root keeps its own page's title
+            if (pageNode != null)
+            {
+                SetNodeHeader(pageNode, pageTitle, url);
+                ScheduleSiteMapRefresh();
             }
         }
 
@@ -166,13 +539,78 @@ namespace HomeNet.Views
                 Document = tabState.Document
             };
             viewer.PreviewMouseWheel += documentViewer_PreviewMouseWheel;
+            viewer.PreviewMouseDown += DocumentViewer_PreviewMouseDown;
 
             tabItem.Content = viewer;
             browserTabControl.Items.Add(tabItem);
             browserTabControl.SelectedItem = tabItem;
 
+            RegisterTabInSidebar(tabState, HomeMenuUrl, "Home");
             LoadHomeMenuIntoTab(tabState);
+
+            // Automatically focus and highlight the search bar when opening the home tab
+            searchBar.Focus();
+            searchBar.SelectAll();
+
             return tabItem;
+        }
+
+        private void SidebarTreeView_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
+        {
+            if (_suppressTreeSelection) return;
+
+            if (sidebarTreeView.SelectedItem is TreeViewItem item)
+            {
+                ActivateSidebarNode(item);
+            }
+        }
+
+        // Shared by the tree and the 2D map: switch to the node's tab and open the node's page there
+        private void ActivateSidebarNode(TreeViewItem item)
+        {
+            if (item?.Tag is not PageNodeContext context) return;
+
+            if (browserTabControl.Items.Cast<TabItem>().FirstOrDefault(t => t.Tag == context.TabState) is TabItem tab)
+            {
+                browserTabControl.SelectedItem = tab;
+                var tabState = context.TabState;
+
+                // Clicking a node for a page that isn't on screen navigates the tab back to it
+                if (tabState.CurrentNode != item)
+                {
+                    if (context.Url == HomeMenuUrl)
+                    {
+                        tabState.Cts?.Cancel();
+                        LoadHomeMenuIntoTab(tabState);
+                        SetCurrentNode(tabState, item);
+                    }
+                    else if (!string.IsNullOrEmpty(context.Url))
+                    {
+                        _ = LoadPageAsync(context.Url, null, "GET", false, tabState, null, item);
+                    }
+                }
+                else
+                {
+                    FocusTreeOnNode(item);
+                }
+            }
+            else
+            {
+                CreateNewTab(context.Url, context.Title ?? item.Header?.ToString() ?? context.Url);
+            }
+        }
+
+        private void ToggleSidebar_Click(object sender, RoutedEventArgs e)
+        {
+            // Toggle sidebar width between 220px and 0px (collapsing/expanding)
+            if (SidebarColumn.Width.Value > 0)
+            {
+                SidebarColumn.Width = new GridLength(0);
+            }
+            else
+            {
+                SidebarColumn.Width = new GridLength(_siteMapMode ? Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth) : _sidebarWidthBeforeMap);
+            }
         }
 
         private void TopBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -223,20 +661,103 @@ namespace HomeNet.Views
             linkP.Margin = new Thickness(20, 0, 0, 0);
 
             Hyperlink searchLink = new Hyperlink(new Run("DuckDuckGo Lite - Recommended Search Engine\n"));
-            searchLink.Command = new Commands.NavigationCommand("https://html.duckduckgo.com/lite/", async target => await LoadPageAsync(target));
+            searchLink.Command = new Commands.NavigationCommand("https://html.duckduckgo.com/lite/", async target => {
+                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
+            });
             linkP.Inlines.Add(searchLink);
 
             Hyperlink wikiLink = new Hyperlink(new Run("\nWikipedia — The Free Encyclopedia\n"));
-            wikiLink.Command = new Commands.NavigationCommand("https://www.wikipedia.org/", async target => await LoadPageAsync(target));
+            wikiLink.Command = new Commands.NavigationCommand("https://www.wikipedia.org/", async target => {
+                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
+            });
             linkP.Inlines.Add(wikiLink);
 
             Hyperlink svendLink = new Hyperlink(new Run("\nSvend's portfolio - Most Simple Test Case\n"));
-            svendLink.Command = new Commands.NavigationCommand("https://svend233.github.io/", async target => await LoadPageAsync(target));
+            svendLink.Command = new Commands.NavigationCommand("https://svend233.github.io/", async target => {
+                await LoadPageAsync(target, null, "GET", false, tabState, tabState.RootNode);
+            });
             linkP.Inlines.Add(svendLink);
 
             tabState.Document.Blocks.Add(linkP);
             tabState.CurrentUrl = string.Empty;
             searchBar.Text = string.Empty;
+        }
+
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            bool isCtrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+            bool isShift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+            bool isAlt = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
+
+            if (isCtrl)
+            {
+                switch (e.Key)
+                {
+                    case Key.T:
+                        CreateNewTabWithHomeMenu();
+                        searchBar.Focus();
+                        e.Handled = true;
+                        break;
+
+                    case Key.W:
+                        if (browserTabControl.SelectedItem is TabItem currentTab)
+                        {
+                            CloseTab(currentTab);
+                        }
+                        e.Handled = true;
+                        break;
+
+                    case Key.L:
+                        searchBar.Focus();
+                        searchBar.SelectAll();
+                        e.Handled = true;
+                        break;
+
+                    case Key.Tab:
+                        if (browserTabControl.Items.Count > 1)
+                        {
+                            int count = browserTabControl.Items.Count;
+                            int nextIndex = isShift
+                                ? (browserTabControl.SelectedIndex - 1 + count) % count
+                                : (browserTabControl.SelectedIndex + 1) % count;
+
+                            browserTabControl.SelectedIndex = nextIndex;
+                        }
+                        e.Handled = true;
+                        break;
+
+                    case Key.R:
+                        if (ActiveTab != null && !string.IsNullOrWhiteSpace(ActiveTab.CurrentUrl))
+                        {
+                            _ = LoadPageAsync(ActiveTab.CurrentUrl, null, "GET", true, ActiveTab);
+                        }
+                        e.Handled = true;
+                        break;
+                }
+            }
+            else if (isAlt)
+            {
+                switch (e.SystemKey)
+                {
+                    case Key.Left:
+                        backButton_Click(this, new RoutedEventArgs());
+                        e.Handled = true;
+                        break;
+
+                    case Key.Right:
+                        forwardButton_Click(this, new RoutedEventArgs());
+                        e.Handled = true;
+                        break;
+                }
+            }
+            else if (e.Key == Key.F5)
+            {
+                if (ActiveTab != null && !string.IsNullOrWhiteSpace(ActiveTab.CurrentUrl))
+                {
+                    _ = LoadPageAsync(ActiveTab.CurrentUrl, null, "GET", true, ActiveTab);
+                }
+                e.Handled = true;
+            }
         }
 
         private void browserTabControl_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -268,6 +789,11 @@ namespace HomeNet.Views
             {
                 searchBar.Text = ActiveTab.CurrentUrl ?? string.Empty;
                 UpdateNavigationButtons();
+
+                if (ActiveTab.CurrentNode != null)
+                {
+                    FocusTreeOnNode(ActiveTab.CurrentNode);
+                }
             }
         }
 
@@ -312,7 +838,8 @@ namespace HomeNet.Views
                 };
             }
 
-            await LoadPageAsync(targetUrl, postData, method);
+            // Typed URLs and searches have no source page, so they nest under the tab root
+            await LoadPageAsync(targetUrl, postData, method, false, ActiveTab);
         }
 
         private async void backButton_Click(object sender, RoutedEventArgs e)
@@ -337,7 +864,9 @@ namespace HomeNet.Views
             }
         }
 
-        private async Task LoadPageAsync(string url, Dictionary<string, string> postData = null, string method = "GET", bool isHistoryNavigation = false, BrowserTabState targetTab = null)
+        /// <param name="parentNode">Sidebar node of the page the navigation came from. Null means the tab root.</param>
+        /// <param name="targetNode">An existing sidebar node to load into (sidebar clicks), instead of creating one.</param>
+        private async Task LoadPageAsync(string url, Dictionary<string, string> postData = null, string method = "GET", bool isHistoryNavigation = false, BrowserTabState targetTab = null, TreeViewItem parentNode = null, TreeViewItem targetNode = null)
         {
             var tab = targetTab ?? ActiveTab;
             if (tab == null)
@@ -350,6 +879,9 @@ namespace HomeNet.Views
             tab.Cts?.Dispose();
             tab.Cts = new CancellationTokenSource();
             var cancellationToken = tab.Cts.Token;
+
+            // Tracks the URL after any redirects, so the tree and relative links use the real page address
+            string finalUrl = url;
 
             try
             {
@@ -364,7 +896,11 @@ namespace HomeNet.Views
                 HomeNetEngine engine = new HomeNetEngine(
                     statusMessage => renderFieldStatus(statusMessage),
                     newUrl => {
-                        searchBar.Text = newUrl;
+                        finalUrl = newUrl;
+                        if (ActiveTab == tab)
+                        {
+                            searchBar.Text = newUrl;
+                        }
                         tab.CurrentUrl = newUrl;
                     }
                 );
@@ -376,40 +912,24 @@ namespace HomeNet.Views
                 int headerBodySplit = rawResponse.IndexOf("\r\n\r\n", StringComparison.Ordinal);
                 string htmlBody = headerBodySplit >= 0 ? rawResponse.Substring(headerBodySplit + 4) : rawResponse;
 
+                string pageTitle = GetPageTitle(htmlBody, finalUrl);
+
+                // Resolve the sidebar node only after a successful fetch, so failed or cancelled loads leave no nodes behind
+                TreeViewItem pageNode = ResolvePageNode(tab, finalUrl, pageTitle, method, isHistoryNavigation, parentNode, targetNode);
+                SetCurrentNode(tab, pageNode);
+
                 HomeNetParser parser = new HomeNetParser();
 
                 parser.BuildFlowDocumentFromHtml(htmlBody, tab.Document, async (clickedUrl, formData, httpMethod) =>
                 {
-                    if (string.IsNullOrEmpty(clickedUrl) ||
-                        clickedUrl.StartsWith("#") ||
-                        clickedUrl.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return;
-                    }
+                    string targetUrl = ResolveLinkUrl(clickedUrl, finalUrl);
+                    if (targetUrl == null) return;
 
-                    if (clickedUrl.StartsWith("//"))
-                    {
-                        clickedUrl = "https:" + clickedUrl;
-                    }
+                    // pageNode is captured per rendered page, so the click nests under the page it was clicked on
+                    await LoadPageAsync(targetUrl, formData, httpMethod, false, tab, pageNode);
+                }, finalUrl);
 
-                    string targetUrl = clickedUrl;
-                    if (!Uri.TryCreate(clickedUrl, UriKind.Absolute, out Uri absoluteUri))
-                    {
-                        Uri baseUri = new Uri(url);
-                        if (Uri.TryCreate(baseUri, clickedUrl, out Uri combinedUri))
-                        {
-                            targetUrl = combinedUri.ToString();
-                        }
-                        else
-                        {
-                            return;
-                        }
-                    }
-
-                    await LoadPageAsync(targetUrl, formData, httpMethod, false, tab);
-                }, url);
-
-                UpdateCurrentTabContent(htmlBody, url, tab);
+                UpdateCurrentTabContent(pageTitle, finalUrl, tab, pageNode);
 
                 if (!isHistoryNavigation)
                 {
@@ -420,9 +940,10 @@ namespace HomeNet.Views
 
                     tab.History.Add(new HistoryEntry
                     {
-                        Url = url,
+                        Url = finalUrl,
                         Method = method,
-                        PostData = postData
+                        PostData = postData,
+                        Node = pageNode
                     });
                     tab.HistoryIndex = tab.History.Count - 1;
                 }
@@ -447,6 +968,40 @@ namespace HomeNet.Views
                     loadingProgressBar.Visibility = Visibility.Collapsed;
                 }
             }
+        }
+
+        // Decides which sidebar node a successfully loaded page belongs to.
+        private TreeViewItem ResolvePageNode(BrowserTabState tab, string pageUrl, string pageTitle, string method, bool isHistoryNavigation, TreeViewItem parentNode, TreeViewItem targetNode)
+        {
+            // Sidebar click: reuse the clicked node
+            if (targetNode != null)
+            {
+                return targetNode;
+            }
+
+            // Back / Forward / Reload: return to the node stored with the history entry
+            if (isHistoryNavigation &&
+                tab.HistoryIndex >= 0 && tab.HistoryIndex < tab.History.Count &&
+                tab.History[tab.HistoryIndex].Node != null)
+            {
+                return tab.History[tab.HistoryIndex].Node;
+            }
+
+            if (tab.RootNode == null)
+            {
+                return null;
+            }
+
+            // First page of a tab opened directly on a URL: the tab root IS that page
+            bool rootIsHomeMenu = tab.RootNode.Tag is PageNodeContext rootCtx && rootCtx.Url == HomeMenuUrl;
+            if (parentNode == null && tab.History.Count == 0 && !rootIsHomeMenu)
+            {
+                return tab.RootNode;
+            }
+
+            // POST results (searches, forms) are distinct pages even at the same URL, so never merge them
+            bool allowReuse = !string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase);
+            return GetOrAddChildNode(parentNode ?? tab.RootNode, tab, pageUrl, pageTitle, allowReuse);
         }
 
         private void documentViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -515,17 +1070,12 @@ namespace HomeNet.Views
         {
 
         }
+    }
 
-        private void homeButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (ActiveTab != null)
-            {
-                LoadHomeMenuIntoTab(ActiveTab);
-                if (browserTabControl.SelectedItem is TabItem selectedTabItem)
-                {
-                    selectedTabItem.Header = "Home";
-                }
-            }
-        }
+    public class PageNodeContext
+    {
+        public string Url { get; set; }
+        public string Title { get; set; }
+        public BrowserTabState TabState { get; set; }
     }
 }
