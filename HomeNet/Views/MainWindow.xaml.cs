@@ -19,7 +19,6 @@ namespace HomeNet.Views
     public partial class MainWindow : Window
     {
         private ScrollViewer _cachedScrollViewer = null;
-        private TreeViewItem _sessionRoot;
         private const string HomeMenuUrl = "HomeMenu";
 
         // Browser settings: the search engine for omnibox searches (POST form field) and the start page's quick links
@@ -29,7 +28,8 @@ namespace HomeNet.Views
         {
             ("DuckDuckGo Lite - Recommended Search Engine", SearchEngineUrl),
             ("Wikipedia — The Free Encyclopedia", "https://www.wikipedia.org/"),
-            ("Svend's portfolio - Most Simple Test Case", "https://svend233.github.io/")
+            ("Svend's portfolio - Most Simple Test Case", "https://svend233.github.io/"),
+            ("Browser Basics - HTML & CSS Reference", "https://wamidz.github.io/")
         };
         private const int MaxTreeHeaderLength = 34;
         private const double SiteMapSidebarWidth = 460;
@@ -110,12 +110,13 @@ namespace HomeNet.Views
 
         private void InitializeSidebarTree()
         {
-            _sessionRoot = new TreeViewItem { Header = "🌐 Active Session", IsExpanded = true };
-            sidebarTreeView.Items.Add(_sessionRoot);
+            // One tree per tab: the sidebar only ever holds the active tab's root node (see ShowTabTree)
+            sidebarTreeView.Items.Clear();
         }
 
-        // Creates the tab's root node. A tab opened from a link (middle-click) nests under the page it was opened from.
-        private void RegisterTabInSidebar(BrowserTabState tabState, string initialUrl, string title, TreeViewItem parentNode = null)
+        // Creates the tab's own tree root. A tab opened from a link (middle-click) still gets its own tree;
+        // the page it came from is only noted in the root's tooltip.
+        private void RegisterTabInSidebar(BrowserTabState tabState, string initialUrl, string title, TreeViewItem openedFromNode = null)
         {
             var tabNode = new TreeViewItem
             {
@@ -124,11 +125,34 @@ namespace HomeNet.Views
             };
             SetNodeHeader(tabNode, title, initialUrl);
 
-            var container = parentNode ?? _sessionRoot;
-            container.Items.Add(tabNode);
+            if (openedFromNode?.Tag is PageNodeContext source)
+            {
+                tabNode.ToolTip = tabNode.ToolTip + "\nOpened from: " + (source.Title ?? source.Url);
+            }
 
             tabState.RootNode = tabNode;
             SetCurrentNode(tabState, tabNode);
+        }
+
+        // Swaps the sidebar to show only the given tree root
+        private void ShowTabTree(TreeViewItem root)
+        {
+            if (sidebarTreeView.Items.Count == 1 && sidebarTreeView.Items[0] == root) return;
+
+            bool wasSuppressed = _suppressTreeSelection;
+            _suppressTreeSelection = true;
+            try
+            {
+                sidebarTreeView.Items.Clear();
+                if (root != null)
+                {
+                    sidebarTreeView.Items.Add(root);
+                }
+            }
+            finally
+            {
+                _suppressTreeSelection = wasSuppressed;
+            }
         }
 
         // Returns the existing child of parentNode for this URL (same tab), or creates one. Prevents duplicate nodes.
@@ -205,16 +229,21 @@ namespace HomeNet.Views
             if (current == null) return;
 
             var path = new HashSet<TreeViewItem>();
+            TreeViewItem treeRoot = current;
             for (var n = current; n != null; n = n.Parent as TreeViewItem)
             {
                 path.Add(n);
+                treeRoot = n;
             }
 
             _suppressTreeSelection = true;
             try
             {
-                _sessionRoot.IsExpanded = true;
-                ApplyTreeFocus(_sessionRoot, path, current);
+                // Show this tab's tree only, then expand just the branch leading to the current page
+                ShowTabTree(treeRoot);
+                treeRoot.IsExpanded = true;
+                treeRoot.FontWeight = treeRoot == current ? FontWeights.Bold : FontWeights.Normal;
+                ApplyTreeFocus(treeRoot, path, current);
                 current.IsSelected = true;
             }
             finally
@@ -247,13 +276,14 @@ namespace HomeNet.Views
                 _siteMapRefreshQueued = false;
                 if (_siteMapMode)
                 {
-                    siteMapView.Render(_sessionRoot, ActiveTab?.CurrentNode);
+                    siteMapView.Render(ActiveTab?.RootNode, ActiveTab?.CurrentNode);
                 }
             }), DispatcherPriority.Background);
         }
 
         private void ToggleSiteMap_Click(object sender, RoutedEventArgs e)
         {
+            FinishSidebarSlide();
             _siteMapMode = !_siteMapMode;
 
             if (_siteMapMode)
@@ -269,7 +299,7 @@ namespace HomeNet.Views
                 siteMapView.Visibility = Visibility.Visible;
                 siteMapToggleButton.Content = "☰";
                 siteMapToggleButton.ToolTip = "Show tree view";
-                siteMapView.Render(_sessionRoot, ActiveTab?.CurrentNode);
+                siteMapView.Render(ActiveTab?.RootNode, ActiveTab?.CurrentNode);
             }
             else
             {
@@ -329,23 +359,6 @@ namespace HomeNet.Views
             return null;
         }
 
-        // Moves root nodes of other (still open) tabs out of a subtree that is about to be removed.
-        private void RehomeForeignTabRoots(TreeViewItem node, BrowserTabState closingTab)
-        {
-            foreach (var child in node.Items.OfType<TreeViewItem>().ToList())
-            {
-                if (child.Tag is PageNodeContext ctx && ctx.TabState != closingTab && ctx.TabState?.RootNode == child)
-                {
-                    node.Items.Remove(child);
-                    _sessionRoot.Items.Add(child);
-                }
-                else
-                {
-                    RehomeForeignTabRoots(child, closingTab);
-                }
-            }
-        }
-
         private void newTabButton_Click(object sender, RoutedEventArgs e)
         {
             CreateNewTabWithHomeMenu();
@@ -390,7 +403,6 @@ namespace HomeNet.Views
 
                     if (tabState.RootNode != null)
                     {
-                        RehomeForeignTabRoots(tabState.RootNode, tabState);
                         (tabState.RootNode.Parent as ItemsControl)?.Items.Remove(tabState.RootNode);
                     }
 
@@ -543,7 +555,9 @@ namespace HomeNet.Views
             // Background tabs too, so a tab opened with middle-click shows its title once it has loaded
             if (FindTabItem(tab) is TabItem tabItem)
             {
-                tabItem.Header = pageTitle.Length > 20 ? pageTitle.Substring(0, 17) + "..." : pageTitle;
+                // Full title: the tab template trims it with "…" to fit the tab width
+                tabItem.Header = pageTitle;
+                tabItem.ToolTip = pageTitle;
             }
 
             // Only the node for this page gets renamed; the tab root keeps its own page's title
@@ -663,6 +677,7 @@ namespace HomeNet.Views
 
         private void ToggleSidebar_Click(object sender, RoutedEventArgs e)
         {
+            FinishSidebarSlide();
             bool isOpen = SidebarColumn.Width.Value > 0;
             SetSidebarOpen(!isOpen);
         }
@@ -670,10 +685,12 @@ namespace HomeNet.Views
         // Opens or fully closes the sidebar. Closed means zero width and a collapsed splitter, so it takes no space.
         private void SetSidebarOpen(bool open)
         {
+            FinishSidebarSlide();
+
             if (open)
             {
                 double width = _siteMapMode ? Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth) : _sidebarWidthBeforeMap;
-                SidebarColumn.Width = new GridLength(width);
+                AnimateSidebarColumn(width);
                 sidebarSplitter.Visibility = Visibility.Visible;
 
                 if (ActiveTab?.CurrentNode != null)
@@ -689,8 +706,8 @@ namespace HomeNet.Views
                     _sidebarWidthBeforeMap = SidebarColumn.Width.Value;
                 }
 
-                SidebarColumn.Width = new GridLength(0);
-                sidebarSplitter.Visibility = Visibility.Collapsed;
+                // Slides shut; the splitter goes once the sidebar is fully closed
+                AnimateSidebarColumn(0, () => sidebarSplitter.Visibility = Visibility.Collapsed);
             }
         }
 
@@ -721,43 +738,10 @@ namespace HomeNet.Views
         {
             _renderedPages.Remove(tabState);
             tabState.Document.Blocks.Clear();
-            tabState.Document.Background = Brushes.White;
-            tabState.Document.Foreground = Brushes.Black;
             tabState.Title = "Home";
 
-            Paragraph welcomeP = new Paragraph();
-            welcomeP.FontSize = 20;
-            welcomeP.FontWeight = FontWeights.Bold;
-            welcomeP.Margin = new Thickness(0, 20, 0, 10);
-            welcomeP.Inlines.Add(new Run("Welcome to HomeNet"));
-            tabState.Document.Blocks.Add(welcomeP);
-
-            Paragraph descP = new Paragraph();
-            descP.FontSize = 14;
-            descP.Margin = new Thickness(0, 0, 0, 20);
-            descP.Inlines.Add(new Run("Your custom C# and WPF web browser. Quick links:"));
-            tabState.Document.Blocks.Add(descP);
-
-            Paragraph linkP = new Paragraph();
-            linkP.FontSize = 14;
-            linkP.Margin = new Thickness(20, 0, 0, 0);
-
-            for (int i = 0; i < StartPageLinks.Length; i++)
-            {
-                if (i > 0)
-                {
-                    linkP.Inlines.Add(new LineBreak());
-                    linkP.Inlines.Add(new LineBreak());
-                }
-
-                Hyperlink quickLink = new Hyperlink(new Run(StartPageLinks[i].Title));
-                quickLink.Command = new Commands.NavigationCommand(StartPageLinks[i].Url, async target => {
-                    await LoadPageAsync(target, null, "GET", null, tabState, tabState.RootNode);
-                });
-                linkP.Inlines.Add(quickLink);
-            }
-
-            tabState.Document.Blocks.Add(linkP);
+            // Centred search box and quick link cards (MainWindow.HomePage.cs)
+            BuildHomePage(tabState);
             tabState.CurrentUrl = string.Empty;
             tabState.ShowingError = false;
             tabState.RetryLoad = null;
