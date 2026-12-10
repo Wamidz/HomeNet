@@ -68,6 +68,8 @@
             <DockPanel LastChildFill="False">
                 <Button x:Name="clearButton" DockPanel.Dock="Left" Content="&#xE894;" Width="26" Height="26" FontSize="12"
                         Style="{DynamicResource Chrome.IconButton}" ToolTip="Clear console (Ctrl+L in the input)" Click="ClearButton_Click"/>
+                <Button x:Name="copyAllButton" DockPanel.Dock="Left" Content="&#xE8C8;" Width="26" Height="26" FontSize="12"
+                        Style="{DynamicResource Chrome.IconButton}" ToolTip="Copy the whole console as text" Click="CopyAllButton_Click"/>
                 <TextBlock x:Name="countsText" DockPanel.Dock="Left" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11"
                            Foreground="{DynamicResource Chrome.TextMutedBrush}"/>
                 <CheckBox x:Name="scriptsEnabledBox" DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="11"

@@ -178,6 +178,30 @@ namespace HomeNet.Views
             }
         }
 
+        // The whole console as plain text with times and kinds, ready to paste into a bug report or chat
+        private void CopyAllButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_log == null || _log.Entries.Count == 0) return;
+            string text = string.Join(Environment.NewLine, _log.Entries.Select(entry =>
+            {
+                string kind = entry.Kind is ConsoleEntryKind.Log or ConsoleEntryKind.Result ? "" : "[" + entry.Kind.ToString().ToLowerInvariant() + "] ";
+                return $"{entry.Time:HH:mm:ss.fff} {kind}{entry}";
+            }));
+            CopyText(text);
+        }
+
+        private static void CopyText(string text)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                // Another program holds the clipboard; nothing useful to do
+            }
+        }
+
         // Ctrl+C copies the selected entries as plain text, Ctrl+A selects them all
         private void EntryList_KeyDown(object sender, KeyEventArgs e)
         {

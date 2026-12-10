@@ -100,6 +100,7 @@ namespace HomeNet.Scripting
         // One task (a script file, a timer callback, an event) may not run longer than this
         private static readonly TimeSpan TaskTimeLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan SlowScriptWarning = TimeSpan.FromSeconds(15);
+        private const double SlowStepMs = 200;
         private static readonly TimeSpan ScriptDownloadBudget = TimeSpan.FromSeconds(30);
 
         // Snapshots for the UI are at least this far apart, so a burst of DOM changes renders once
@@ -492,9 +493,11 @@ namespace HomeNet.Scripting
                 }
                 string name = uri.IsFile ? Path.GetFileName(uri.LocalPath) : uri.AbsoluteUri;
                 ParseResult parsed;
+                var clock = Stopwatch.StartNew();
                 try
                 {
                     parsed = Parser.Parse(new SourceText(code, name));
+                    ReportTiming($"Parsed the script ({code.Length / 1024} KB)", clock.Elapsed, uri.AbsoluteUri);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
@@ -506,6 +509,7 @@ namespace HomeNet.Scripting
                 Post(() =>
                 {
                     _dom!.CurrentScript = element;
+                    var run = Stopwatch.StartNew();
                     try
                     {
                         _engine!.Execute(parsed);
@@ -517,6 +521,7 @@ namespace HomeNet.Scripting
                     finally
                     {
                         _dom.CurrentScript = null;
+                        ReportTiming("Ran the script", run.Elapsed, uri.AbsoluteUri);
                         // Like browsers: a script that throws still counts as loaded
                         completed(true);
                     }
@@ -637,10 +642,13 @@ namespace HomeNet.Scripting
         // Parses off the script thread (it can take a while for big bundles), then runs on it as its element.
         private Task ExecuteAsync(string code, PageScript script, CancellationToken token)
         {
+            var clock = Stopwatch.StartNew();
             ParseResult parsed = Parser.Parse(new SourceText(code, script.Name));
+            ReportTiming($"Parsed the script ({code.Length / 1024} KB)", clock.Elapsed, script.Name);
             return OnScriptThreadAsync(() =>
             {
                 _dom!.CurrentScript = script.Element;
+                var run = Stopwatch.StartNew();
                 try
                 {
                     _engine!.Execute(parsed);
@@ -648,6 +656,7 @@ namespace HomeNet.Scripting
                 finally
                 {
                     _dom.CurrentScript = null;
+                    ReportTiming("Ran the script", run.Elapsed, script.Name);
                 }
             }, token);
         }
@@ -679,6 +688,7 @@ namespace HomeNet.Scripting
             {
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
                 cts.CancelAfter(ScriptDownloadBudget);
+                var clock = Stopwatch.StartNew();
 
                 if (uri.IsFile)
                 {
@@ -699,6 +709,7 @@ namespace HomeNet.Scripting
                 if (response.Content.Headers.ContentLength > MaxScriptBytes) throw new IOException($"the {what} is larger than {MaxScriptBytes / (1024 * 1024)} MB");
                 byte[] body = await response.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
                 if (body.Length > MaxScriptBytes) throw new IOException($"the {what} is larger than {MaxScriptBytes / (1024 * 1024)} MB");
+                ReportTiming($"Downloaded the {what} ({body.Length / 1024} KB)", clock.Elapsed, uri.AbsoluteUri);
                 return DecodeScript(body, response.Content.Headers.ContentType?.CharSet);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -748,7 +759,9 @@ namespace HomeNet.Scripting
         private void SendUpdate()
         {
             if (_dom == null || _uiRendering || !_dom.HasPendingUpdate) return;
+            var clock = Stopwatch.StartNew();
             DomRenderUpdate update = _dom.TakeUpdate();
+            ReportTiming("Copied the page for the screen", clock.Elapsed);
             _lastRender = _loop.Now;
             _uiRendering = true;
             if (IsDisposed) return;
@@ -788,8 +801,17 @@ namespace HomeNet.Scripting
         {
             "error" => ConsoleEntryKind.Error,
             "warn" => ConsoleEntryKind.Warn,
+            "timing" => ConsoleEntryKind.System,
             _ => ConsoleEntryKind.Info
         }, message);
+
+        // Thread-safe. Puts how long a step took in the console when it was slow enough to notice, so a slow
+        // page shows where its time goes (downloads, parsing, running scripts, drawing).
+        public void ReportTiming(string what, TimeSpan elapsed, string source = "")
+        {
+            if (elapsed.TotalMilliseconds < SlowStepMs || IsDisposed) return;
+            _console.Add(ConsoleEntryKind.System, $"{what}: {elapsed.TotalMilliseconds:0} ms", source);
+        }
 
         void IPageDomHost.SubmitForm(string url, string method, Dictionary<string, string> fields) =>
             OnUiThread(() => _options.SubmitForm(url, method, fields));

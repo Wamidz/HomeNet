@@ -1170,6 +1170,24 @@ namespace HomeNet.Scripting.Web
     });
     defineGlobal('WebSocket', WebSocket);
 
+    // ---- Worker (not supported yet) ---------------------------------------------------------------------------
+    // A worker that never starts: messages to it are dropped and it never answers, so a page that uses one for
+    // optional work (Jellyfin decodes image placeholders in one) keeps working without it.
+    var warnedWorkers = false;
+    function Worker(url, options) {
+        if (!(this instanceof Worker)) throw new TypeError("Failed to construct 'Worker': Please use the 'new' operator.");
+        EventTarget.call(this);
+        this.onmessage = this.onmessageerror = this.onerror = null;
+        if (!warnedWorkers) { warnedWorkers = true; web.log('warn', "Web Workers aren't supported by HomeNet yet; the page's worker won't run."); }
+    }
+    Worker.prototype = Object.create(EventTarget.prototype);
+    hidden(Worker.prototype, 'constructor', Worker);
+    methods(Worker.prototype, {
+        postMessage: function () { },
+        terminate: function () { }
+    });
+    defineGlobal('Worker', Worker);
+
     // ---- IntersectionObserver / ResizeObserver --------------------------------------------------------------
     // HomeNet doesn't track layout from scripts yet: every observed element counts as visible (so lazy-loaded
     // images load) and is reported once at its estimated size.

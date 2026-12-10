@@ -342,5 +342,18 @@ namespace HomeNet.Tests
                 }).catch(function (e) { log.push('failed ' + e.message); });");
             Assert.Equal("chunk 1,loaded 0,failed error", page.Eval("log.join()"));
         }
+
+        [Fact]
+        public void Worker_constructs_but_never_runs()
+        {
+            // Jellyfin's image loader creates a worker when its module loads; that must not throw
+            var page = new DomTestPage();
+            Assert.Equal("true|0", page.Eval(@"
+                var got = 0, w = new Worker('blurhash.worker.js');
+                w.addEventListener('message', function () { got++; });
+                w.postMessage({ hash: 'x' }); w.terminate();
+                (w instanceof EventTarget) + '|' + got"));
+            Assert.Contains(page.Console, line => line.Contains("Web Workers aren't supported"));
+        }
 }
 }

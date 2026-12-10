@@ -231,12 +231,14 @@ namespace HomeNet.Views
         // The host sends the next snapshot only after RenderCompleted, so this always reports back, however it ends.
         private async void ApplyDomUpdate(BrowserTabState tab, PageScriptHost host, DomRenderUpdate update)
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 await ApplyDomUpdateAsync(tab, host, update);
             }
             finally
             {
+                if (update.Document != null) host.ReportTiming("Drew the page", clock.Elapsed);
                 host.RenderCompleted();
             }
         }

@@ -50,6 +50,7 @@ namespace HomeNet.Scripting.Web
         private readonly IWebHost _host;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly Dictionary<int, CancellationTokenSource> _requests = new Dictionary<int, CancellationTokenSource>();
+        private const double SlowRequestMs = 500;
         private int _nextRequest;
         private StorageObject? _local;
         private StorageObject? _session;
@@ -369,11 +370,20 @@ namespace HomeNet.Scripting.Web
             int id = ++_nextRequest;
             var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
             _requests[id] = cts;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
             Task<ScriptHttpResponse> task = Start(request, cts.Token, out _);
             task.ContinueWith(done =>
             {
+                TimeSpan network = clock.Elapsed;
                 _host.Post(() =>
                 {
+                    // Slow requests, and how long the answer then waited for the busy script thread
+                    TimeSpan queued = clock.Elapsed - network;
+                    if (network.TotalMilliseconds >= SlowRequestMs || queued.TotalMilliseconds >= SlowRequestMs)
+                    {
+                        _host.Log("timing", $"{ToStr(request.Get("method")).ToUpperInvariant()} {ToStr(request.Get("url"))}: " +
+                            $"{network.TotalMilliseconds:0} ms on the network, then {queued.TotalMilliseconds:0} ms waiting for the page's scripts");
+                    }
                     bool aborted = !_requests.Remove(id);
                     cts.Dispose();
                     if (aborted) return; // abort() already told the script

@@ -136,5 +136,18 @@ namespace HomeNet.Tests
             Assert.Equal("again", page.Eval("log[log.length - 1]"));
             Assert.Equal(2, page.StylesheetLoads.Count);
         }
+
+        [Fact]
+        public void Sizes_of_nested_inline_elements_finish()
+        {
+            // Measuring a span in a span used to recurse until the stack overflowed (Jellyfin's home page crashed)
+            var page = new DomTestPage("<!DOCTYPE html><html><head><style>.card { display: inline-block; padding: 4px; }</style></head><body>" +
+                "<div style='width: 400px'><span id='outer'>ab <span id='inner'>cdef</span> <a class='card'><span>x</span><b><i>deep</i></b></a></span></div></body></html>");
+            Assert.Equal("true|true|true", page.Eval(@"
+                var o = document.getElementById('outer').getBoundingClientRect();
+                var i = document.getElementById('inner').getBoundingClientRect();
+                var c = document.querySelector('.card');
+                (o.width > i.width && i.width > 0) + '|' + (c.offsetWidth > 8) + '|' + (c.querySelector('i').offsetWidth > 0)"));
+        }
 }
 }

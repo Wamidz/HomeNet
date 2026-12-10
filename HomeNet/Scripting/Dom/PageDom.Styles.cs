@@ -560,15 +560,32 @@ namespace HomeNet.Scripting.Dom
             return Math.Max(0, BorderBoxWidth(element) - HorizontalExtras(element, ParentContentWidth(element)));
         }
 
-        private double ParentContentWidth(DomNode element) =>
-            element.Parent != null && element.Parent.IsElement ? ContentWidth(element.Parent) : ViewportWidth;
+        // The containing block's content width: the nearest block-level ancestor. Inline and inline-block
+        // ancestors are skipped, because their width comes from their children; measuring a child against
+        // them would loop forever (a span in a span overflowed the stack on Jellyfin's home page).
+        private double ParentContentWidth(DomNode element)
+        {
+            for (DomNode node = element.Parent; node != null && node.IsElement; node = node.Parent)
+            {
+                if (node.TagName is "html" or "body" || IsBlockLevel(ComputedStyle(node)["display"])) return ContentWidth(node);
+            }
+            return ViewportWidth;
+        }
+
+        // Elements being measured right now: a size that (through some style we didn't foresee) depends on
+        // itself counts as 0 instead of recursing until the stack runs out
+        private readonly HashSet<DomNode> _measuringWidth = new HashSet<DomNode>();
+        private readonly HashSet<DomNode> _measuringHeight = new HashSet<DomNode>();
 
         // offsetWidth
         public double BorderBoxWidth(DomNode element)
         {
             EnsureCascade();
             if (_widths.TryGetValue(element, out double cached)) return cached;
+            if (!_measuringWidth.Add(element)) return 0;
             double width = 0;
+            try
+            {
             if (IsRendered(element))
             {
                 Dictionary<string, string> style = ComputedStyle(element);
@@ -605,6 +622,11 @@ namespace HomeNet.Scripting.Dom
                 if (TryLength(style["min-width"], available, fontSize, out double min, ViewportWidth, ViewportHeight)) width = Math.Max(width, min + (borderBox ? 0 : HorizontalExtras(element, available)));
                 width = Math.Max(0, Math.Round(width));
             }
+            }
+            finally
+            {
+                _measuringWidth.Remove(element);
+            }
             _widths[element] = width;
             return width;
         }
@@ -637,7 +659,10 @@ namespace HomeNet.Scripting.Dom
         {
             EnsureCascade();
             if (_heights.TryGetValue(element, out double cached)) return cached;
+            if (!_measuringHeight.Add(element)) return 0;
             double height = 0;
+            try
+            {
             if (IsRendered(element))
             {
                 Dictionary<string, string> style = ComputedStyle(element);
@@ -672,6 +697,11 @@ namespace HomeNet.Scripting.Dom
                 if (TryLength(style["min-height"], ViewportHeight, fontSize, out double min, ViewportWidth, ViewportHeight) && !style["min-height"].EndsWith("%", StringComparison.Ordinal)) height = Math.Max(height, min);
                 if (TryLength(style["max-height"], ViewportHeight, fontSize, out double max, ViewportWidth, ViewportHeight) && !style["max-height"].EndsWith("%", StringComparison.Ordinal)) height = Math.Min(height, max);
                 height = Math.Max(0, Math.Round(height));
+            }
+            }
+            finally
+            {
+                _measuringHeight.Remove(element);
             }
             _heights[element] = height;
             return height;
