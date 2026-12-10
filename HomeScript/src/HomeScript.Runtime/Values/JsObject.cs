@@ -1,3 +1,4 @@
+using HomeScript.Runtime.Builtins;
 namespace HomeScript.Runtime
 {
     // An ordinary JavaScript object: own properties in insertion order plus a prototype link.
@@ -47,7 +48,11 @@ namespace HomeScript.Runtime
                     if (!descriptor.Writable) existing.Flags &= ~PropertyFlags.Writable;
                     return true;
                 }
-                return false;
+                // Redefining a frozen property with the same attributes and value is allowed and changes nothing
+                // (Babel's class helpers set `prototype` to non-writable twice, for example).
+                if (descriptor.Configurable || descriptor.Enumerable != existing.Enumerable || descriptor.IsAccessor != existing.IsAccessor) return false;
+                if (existing.IsAccessor) return ReferenceEquals(existing.Getter, descriptor.Getter) && ReferenceEquals(existing.Setter, descriptor.Setter);
+                return !descriptor.Writable && ObjectBuiltins.SameValue(existing.Value, descriptor.Value);
             }
             _properties![key] = descriptor;
             return true;
@@ -62,22 +67,37 @@ namespace HomeScript.Runtime
             return true;
         }
 
-        // Own keys in spec order: integer-like keys ascending, then other strings in insertion order.
+        // Own keys in spec order: integer-like keys ascending, then other strings in insertion order, then symbols.
         public virtual IEnumerable<string> OwnKeys()
         {
             if (_properties == null) return Array.Empty<string>();
             List<string>? indices = null;
+            List<string>? symbols = null;
             var others = new List<string>(_properties.Count);
             foreach (string key in _properties.Keys)
             {
                 if (TypeConverter.TryGetArrayIndex(key, out _)) (indices ??= new List<string>()).Add(key);
+                else if (JsSymbol.IsSymbolKey(key)) (symbols ??= new List<string>()).Add(key);
                 else others.Add(key);
             }
+            if (symbols != null) others.AddRange(symbols);
             if (indices == null) return others;
             indices.Sort((a, b) => uint.Parse(a).CompareTo(uint.Parse(b)));
             indices.AddRange(others);
             return indices;
         }
+
+        // Own string keys only (Object.keys, getOwnPropertyNames, for-in, JSON).
+        public IEnumerable<string> OwnStringKeys() => OwnKeys().Where(k => !JsSymbol.IsSymbolKey(k));
+
+        // Own symbol keys only (getOwnPropertySymbols).
+        public IEnumerable<string> OwnSymbolKeys() => OwnKeys().Where(JsSymbol.IsSymbolKey);
+
+        // Symbol-keyed access helpers
+        public JsValue Get(JsSymbol key) => Get(key.Key, this);
+
+        public void DefineData(JsSymbol key, JsValue value, PropertyFlags flags = PropertyFlags.Hidden) =>
+            DefineOwnProperty(key.Key, new PropertyDescriptor(value, flags));
 
         // ------------------------------------------------------------------ property access (with prototype chain)
 

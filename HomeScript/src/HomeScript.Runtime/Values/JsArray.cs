@@ -48,6 +48,20 @@ namespace HomeScript.Runtime
             for (uint i = 0; i < _length; i++) yield return GetIndex(i);
         }
 
+        // The backing list when the array is a plain dense list (no holes, default attributes, writable length,
+        // extensible), so built-ins like shift/splice can edit it directly. Callers must call DenseLengthChanged().
+        internal List<JsValue>? DenseStorageIfSimple()
+        {
+            if (!_lengthWritable || !Extensible || _dense.Count != _length) return null;
+            foreach (JsValue v in _dense)
+            {
+                if (IsHole(v)) return null;
+            }
+            return _dense;
+        }
+
+        internal void DenseLengthChanged() => _length = (uint)_dense.Count;
+
         public bool HasIndex(uint index)
         {
             if (index < _dense.Count) return !IsHole(_dense[(int)index]);
@@ -205,9 +219,9 @@ namespace HomeScript.Runtime
     }
 
     // Thrown from deep inside value code (where no realm is at hand) and turned into a JS RangeError by the interpreter.
-    public sealed class RangeErrorSignal : Exception
+    public sealed class RangeErrorSignal : JsErrorSignal
     {
-        public RangeErrorSignal(string message) : base(message)
+        public RangeErrorSignal(string message) : base(ErrorType.RangeError, message)
         {
         }
     }

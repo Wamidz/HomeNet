@@ -62,6 +62,8 @@ homescript ast app.js           indented syntax tree (--compact for one line)
 homescript ast -e "a + b * c"   same, for inline code
 homescript check app.js         syntax errors only, exit code 1 if any
 homescript run app.js           execute a script (--timeout ms, --max-steps n)
+homescript run a.js b.js c.js   several scripts sharing one global object, like <script> tags, then timers
+                                (--time prints parse/run times, --virtual-time fires timers without waiting)
 homescript run -e "console.log(1 + 1)"
 homescript repl                 evaluate as you type (multi-line input; --ast prints trees instead)
 ```
@@ -85,19 +87,60 @@ stops with a diagnostic instead of overflowing the stack.
 
 ## What the interpreter handles (milestone 2)
 
-Everything the parser accepts except regex literals: var/let/const with hoisting and the temporal dead zone,
+Everything the parser accepts: var/let/const with hoisting and the temporal dead zone,
 per-iteration `let` bindings in loops, closures, `this` binding rules (sloppy and strict), `new` with prototypes
 and `instanceof`, getters/setters, property attributes, sparse arrays, `arguments`, default/rest parameters,
 spread, labels, `switch`, `try`/`catch`/`finally` (including `finally` overriding `return`), `with`, optional
 chaining, logical assignment, tagged templates, `new Function(...)`, and spec-accurate number formatting and
 type coercion.
 
-Built-ins so far are the core set the language needs: `Object` (keys, create, defineProperty, ...),
-`Function.prototype` (call/apply/bind/toString), `Array` (isArray, push, pop, join), `String`/`Number`/`Boolean`
-conversions, the `Error` family, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `globalThis` and `console`.
+## Built-ins (milestone 3)
 
-Not yet: `Math`, `JSON`, `RegExp`, `Date`, most String and Array methods, `Symbol` and the iterator protocol
-(for-of and spread work on arrays and strings), `Map`/`Set`, Promises. Those are milestone 3.
+- **ES5 in full and the common ES2015+ library**: `Object` (all statics, `__proto__`, `__defineGetter__` and
+  friends, integrity levels), `Function`, `Array` (every prototype method including `flat`, `findLast`, `toSorted`,
+  `with`; species-aware), `String` (every method including `padStart`, `replaceAll`, `normalize`, `at`, the HTML
+  methods), `Number` (exact `toFixed`/`toExponential`/`toPrecision`, radix `toString`), `Boolean`, `Math`, `JSON`
+  (parse with reviver, stringify with replacer/indent/`toJSON`, cycle detection), `Date` (spec time maths, local
+  time via `TimeZoneInfo`, ISO and legacy `Date.parse` formats), the `Error` family plus `AggregateError` and
+  `Error.captureStackTrace`, URI functions, `escape`/`unescape`, `Reflect`, `globalThis`.
+- **Symbol**: a real primitive type, the registry (`Symbol.for`/`keyFor`) and the well-known symbols, with
+  `@@iterator`, `@@toPrimitive`, `@@hasInstance`, `@@toStringTag`, `@@species` and the regex symbols honoured.
+- **Iterators**: the full protocol. `for-of`, spread and `Array.from` use it (with fast paths for plain arrays and
+  strings) and close iterators on `break`, `return` and `throw`.
+- **RegExp**: JS patterns are translated to .NET `Regex` (`RegExpTranslator`): ASCII `\d \w \s`, JS `\b`, JS line
+  terminators for `.`/`^`/`$`, flags `dgimsuy`, named groups, backreferences to groups that haven't matched,
+  lookbehind, `\u{...}` and `\p{...}`, Annex B escapes, sticky matching. Compiled programs are cached and every
+  match has a 5 second timeout so a catastrophic pattern can't hang a tab. `exec`, `test`, `match`, `matchAll`,
+  `replace` (with `$<name>` and function replacers), `search`, `split` and the legacy `RegExp.$1` statics.
+- **Promise** with a spec job queue: `then`/`catch`/`finally`, `resolve`, `reject`, `all`, `allSettled`, `any`,
+  `race`, `withResolvers`, `try`. Jobs run when the outermost host call returns (`Evaluate`, `Call`), so the host
+  never has to pump them. Unhandled rejections are reported as `Uncaught (in promise) ...` through
+  `ConsoleOutput`, or through `Realm.UnhandledRejection` if the host sets it.
+- **Collections**: `Map`, `Set` (with the ES2025 set methods), `WeakMap`, `WeakSet`, `WeakRef`, `Map.groupBy` and
+  `Object.groupBy`. Iteration survives deletes and inserts during the loop.
+- **Binary data**: `ArrayBuffer`, `DataView` and the nine typed arrays (`Uint8Array` ... `Float64Array`), with the
+  `%TypedArray%` methods.
+
+Known gaps: no `Proxy`, `BigInt` or `Intl` (`toLocaleString` uses the invariant culture); astral characters inside
+u-mode character classes are approximated; .NET keeps a capture from an earlier iteration of a repeated group
+where JS resets it; `FinalizationRegistry` never calls back. Classes, destructuring, generators and async
+functions are still parser-level gaps (bundles compiled to ES5 by Babel, like Jellyfin's, don't need them).
+
+### Bundle smoke run
+
+`samples/stub-dom.js` is a small in-memory DOM (elements, events, style sheets, `location`/`history`, storage, a
+`fetch` that answers `{}`) for running real web bundles in the CLI. `samples/report-dom.js` prints what the page
+built once the timers go quiet:
+
+```
+homescript run samples/stub-dom.js runtime.js 86.js main.js samples/report-dom.js --time --virtual-time
+```
+
+The milestone 3 exit test is a 1.4 MB webpack bundle with the same libraries as Jellyfin's web client (React 18,
+MUI with Emotion, react-router, TanStack Query, the Jellyfin SDK, date-fns, DOMPurify, core-js, jQuery). It runs to
+completion: React renders the MUI login card into `#root`, Emotion inserts 63 CSS rules, and the query fires its
+`POST /Users/AuthenticateByName`. Release build, cold start: about 1.5 s in total (parse 0.35 s, module
+evaluation and first render 0.6 s, scheduler and effects 0.4 s).
 
 Smoke test: 1,764 npm modules from a local `node_modules` load and run to completion under a tiny CommonJS shim,
 with no engine crashes across the 2,300 that parse.
@@ -106,6 +149,6 @@ with no engine crashes across the 2,300 that parse.
 
 1. Lexer, parser, AST, diagnostics, CLI
 2. Interpreter core: values, scopes, closures, objects and prototypes, exceptions, step/time limits; `homescript run`
-3. Built-ins: Object, Array, String, Number, Math, JSON, console
+3. Built-ins: ES5 library, Symbol, iterators, RegExp, Date, JSON, Math, Promise, Map/Set, typed arrays
 4. HomeNet script host: per-tab script thread, event loop, `setTimeout`
 5. DOM bindings in HomeNet: `getElementById`, `querySelector`, `textContent`, `innerHTML`, `addEventListener`

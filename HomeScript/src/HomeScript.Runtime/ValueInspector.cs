@@ -1,4 +1,5 @@
 using System.Text;
+using HomeScript.Runtime.Builtins;
 
 namespace HomeScript.Runtime
 {
@@ -45,6 +46,32 @@ namespace HomeScript.Runtime
                 }
                 case JsPrimitiveObject p:
                     return $"[{p.ClassName}: {Inspect(p.PrimitiveValue, depth, seen, false)}]";
+                case JsDate d:
+                    return double.IsNaN(d.TimeValue) ? "Invalid Date" : DateMath.ToIsoString(d.TimeValue);
+                case JsRegExp rx:
+                    return "/" + rx.Source + "/" + rx.Flags;
+                case JsWeakMap:
+                    return "WeakMap { <items unknown> }";
+                case JsWeakSet:
+                    return "WeakSet { <items unknown> }";
+                case JsNativeIterator it:
+                    return $"Object [{it.Kind}] {{}}";
+                case JsArrayBuffer buffer:
+                    return $"ArrayBuffer {{ byteLength: {buffer.ByteLength} }}";
+            }
+
+            if (depth < 0 && obj is JsMap or JsSet or JsPromise or JsTypedArray) return $"[{obj.ClassName}]";
+            if (obj is JsMap or JsSet or JsPromise or JsTypedArray)
+            {
+                seen.Add(obj);
+                try
+                {
+                    return InspectSpecial(obj, depth, seen);
+                }
+                finally
+                {
+                    seen.Remove(obj);
+                }
             }
 
             if (depth < 0) return obj is JsArray ? "[Array]" : "[Object]";
@@ -102,6 +129,49 @@ namespace HomeScript.Runtime
             }
         }
 
+        private static string InspectSpecial(JsObject obj, int depth, HashSet<JsObject> seen)
+        {
+            var parts = new List<string>();
+            switch (obj)
+            {
+                case JsMap map:
+                    foreach ((JsValue k, JsValue v) in map.Table.Entries())
+                    {
+                        if (parts.Count >= MaxItems)
+                        {
+                            parts.Add("...");
+                            break;
+                        }
+                        parts.Add($"{Inspect(k, depth - 1, seen, false)} => {Inspect(v, depth - 1, seen, false)}");
+                    }
+                    return $"Map({map.Table.Count}) " + Wrap(parts, "{", "}");
+                case JsSet set:
+                    foreach ((JsValue k, JsValue _) in set.Table.Entries())
+                    {
+                        if (parts.Count >= MaxItems)
+                        {
+                            parts.Add("...");
+                            break;
+                        }
+                        parts.Add(Inspect(k, depth - 1, seen, false));
+                    }
+                    return $"Set({set.Table.Count}) " + Wrap(parts, "{", "}");
+                case JsPromise promise:
+                    string state = promise.State switch
+                    {
+                        PromiseState.Pending => "<pending>",
+                        PromiseState.Fulfilled => Inspect(promise.Result, depth - 1, seen, false),
+                        _ => "<rejected> " + Inspect(promise.Result, depth - 1, seen, false)
+                    };
+                    return "Promise { " + state + " }";
+                default:
+                    var ta = (JsTypedArray)obj;
+                    for (int i = 0; i < ta.Length && i < MaxItems; i++) parts.Add(NumberFormatter.ToJsString(ta.GetElement(i)));
+                    if (ta.Length > MaxItems) parts.Add($"... {ta.Length - MaxItems} more items");
+                    return $"{ta.ClassName}({ta.Length}) " + Wrap(parts, "[", "]");
+            }
+        }
+
         private static string InspectProperty(PropertyDescriptor desc, int depth, HashSet<JsObject> seen)
         {
             if (desc.IsAccessor)
@@ -147,6 +217,7 @@ namespace HomeScript.Runtime
 
         private static string FormatKey(string key)
         {
+            if (JsSymbol.IsSymbolKey(key)) return "[" + JsSymbol.DisplayKey(key) + "]";
             if (key.Length > 0 && (char.IsLetter(key[0]) || key[0] == '_' || key[0] == '$') && key.All(c => char.IsLetterOrDigit(c) || c == '_' || c == '$')) return key;
             return Quote(key);
         }

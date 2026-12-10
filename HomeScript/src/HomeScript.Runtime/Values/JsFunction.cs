@@ -58,6 +58,9 @@ namespace HomeScript.Runtime
 
         public override JsValue Call(JsValue thisValue, JsValue[] arguments) => _call(thisValue, arguments);
 
+        // Set on the built-in iterator next() methods so iteration can skip creating result objects.
+        internal string? IntrinsicNextKind { get; set; }
+
         public override bool IsConstructor => _construct != null;
 
         public override JsValue Construct(JsValue[] arguments, JsObject newTarget) =>
@@ -116,6 +119,7 @@ namespace HomeScript.Runtime
         {
             JsValueType.String => "String",
             JsValueType.Number => "Number",
+            JsValueType.Symbol => "Symbol",
             _ => "Boolean"
         };
 

@@ -68,8 +68,8 @@ namespace HomeScript.Runtime.Interpreter
                 case TemplateLiteral tpl: return EvaluateTemplate(tpl, env);
                 case TaggedTemplateExpression tagged: return EvaluateTaggedTemplate(tagged, env);
 
-                case RegexLiteral:
-                    throw Realm.SyntaxError("Regular expressions are not supported yet");
+                case RegexLiteral rl:
+                    return Builtins.RegExpBuiltins.CreateFromLiteral(Realm, rl.Pattern, rl.Flags);
                 case SpreadElement:
                     throw Realm.SyntaxError("Unexpected spread element");
                 case ErrorExpression:
@@ -242,6 +242,8 @@ namespace HomeScript.Runtime.Interpreter
                     return Realm.NumberPrototype.Get(key, obj);
                 case JsValueType.Boolean:
                     return Realm.BooleanPrototype.Get(key, obj);
+                case JsValueType.Symbol:
+                    return Realm.SymbolPrototype.Get(key, obj);
                 default:
                     ThrowNullishRead(obj, key, site);
                     return JsValue.Undefined;
@@ -251,7 +253,7 @@ namespace HomeScript.Runtime.Interpreter
         private void ThrowNullishRead(JsValue obj, string key, Node site)
         {
             SetPosition(site);
-            throw Realm.TypeError($"Cannot read properties of {TypeConverter.ToStringNoObjects(obj)} (reading '{key}')");
+            throw Realm.TypeError($"Cannot read properties of {TypeConverter.ToStringNoObjects(obj)} (reading '{JsSymbol.DisplayKey(key)}')");
         }
 
         private void PutProperty(JsValue obj, string key, JsValue value, Node site)
@@ -267,17 +269,17 @@ namespace HomeScript.Runtime.Interpreter
             if (obj.IsNullish)
             {
                 SetPosition(site);
-                throw Realm.TypeError($"Cannot set properties of {TypeConverter.ToStringNoObjects(obj)} (setting '{key}')");
+                throw Realm.TypeError($"Cannot set properties of {TypeConverter.ToStringNoObjects(obj)} (setting '{JsSymbol.DisplayKey(key)}')");
             }
             // Primitives: a setter on the prototype still runs; otherwise the write is dropped (TypeError in strict code)
-            JsObject proto = obj.IsString ? Realm.StringPrototype : obj.IsNumber ? Realm.NumberPrototype : Realm.BooleanPrototype;
+            JsObject proto = obj.IsString ? Realm.StringPrototype : obj.IsNumber ? Realm.NumberPrototype : obj.IsSymbol ? Realm.SymbolPrototype : Realm.BooleanPrototype;
             PropertyDescriptor? desc = proto.FindProperty(key);
             if (desc is { IsAccessor: true, Setter: not null })
             {
                 desc.Setter.Call(obj, new[] { value });
                 return;
             }
-            if (_strict) throw Realm.TypeError($"Cannot create property '{key}' on {TypeConverter.TypeOf(obj)} '{TypeConverter.ToStringNoObjects(obj)}'");
+            if (_strict) throw Realm.TypeError($"Cannot create property '{JsSymbol.DisplayKey(key)}' on {TypeConverter.TypeOf(obj)} '{(obj.IsSymbol ? obj.AsSymbol.ToString() : TypeConverter.ToStringNoObjects(obj))}'");
         }
 
         private void PutMember(JsValue obj, JsValue key, JsValue value, Node site)
@@ -535,13 +537,14 @@ namespace HomeScript.Runtime.Interpreter
 
                 var p = (Property)member;
                 string name = PropertyKeyName(p, env);
+                string fnName = JsSymbol.IsSymbolKey(name) && JsSymbol.FromKey(name) is { } keySymbol ? keySymbol.FunctionName : name;
 
                 switch (p.Kind)
                 {
                     case PropertyKind.Init when p.Method:
                     {
                         var fe = (FunctionExpression)p.Value;
-                        ScriptFunction method = CreateFunction(name, fe.Params, fe.Body, fe.Span, env, FunctionKind.Method);
+                        ScriptFunction method = CreateFunction(fnName, fe.Params, fe.Body, fe.Span, env, FunctionKind.Method);
                         result.DefineOwnProperty(name, new PropertyDescriptor(method));
                         break;
                     }
@@ -555,7 +558,7 @@ namespace HomeScript.Runtime.Interpreter
                             else if (proto.IsNull) result.Prototype = null;
                             break;
                         }
-                        JsValue value = EvaluateNamed(p.Value, env, name);
+                        JsValue value = EvaluateNamed(p.Value, env, fnName);
                         result.DefineOwnProperty(name, new PropertyDescriptor(value));
                         break;
                     }
@@ -563,8 +566,8 @@ namespace HomeScript.Runtime.Interpreter
                     case PropertyKind.Set:
                     {
                         var fe = (FunctionExpression)p.Value;
-                        string fnName = (p.Kind == PropertyKind.Get ? "get " : "set ") + name;
-                        ScriptFunction accessor = CreateFunction(fnName, fe.Params, fe.Body, fe.Span, env, FunctionKind.Method);
+                        string accessorName = (p.Kind == PropertyKind.Get ? "get " : "set ") + fnName;
+                        ScriptFunction accessor = CreateFunction(accessorName, fe.Params, fe.Body, fe.Span, env, FunctionKind.Method);
                         PropertyDescriptor? existing = result.GetOwnProperty(name);
                         JsFunction? getter = p.Kind == PropertyKind.Get ? accessor : existing is { IsAccessor: true } ? existing.Getter : null;
                         JsFunction? setter = p.Kind == PropertyKind.Set ? accessor : existing is { IsAccessor: true } ? existing.Setter : null;

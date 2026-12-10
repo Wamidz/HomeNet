@@ -36,6 +36,11 @@ namespace HomeScript.Runtime.Builtins
                 return new BoundFunction(realm, fn, Realm.Arg(args, 0), bound);
             });
 
+            NativeFunction hasInstance = realm.CreateFunction("[Symbol.hasInstance]", 1, (thisValue, args) =>
+                Interpreter.Operators.OrdinaryHasInstance(realm, thisValue, Realm.Arg(args, 0)));
+            proto.DefineData(JsSymbol.HasInstance, hasInstance, PropertyFlags.None);
+            realm.Intrinsics["%FunctionHasInstance%"] = hasInstance;
+
             realm.DefineMethod(proto, "toString", 0, (thisValue, args) =>
             {
                 if (thisValue.IsObject && thisValue.AsObject is JsFunction fn) return fn.ToString() ?? string.Empty;

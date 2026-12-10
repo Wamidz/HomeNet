@@ -11,7 +11,7 @@ namespace HomeScript.Cli
     //   tokens   print the token stream with line:column positions
     //   ast      print the syntax tree (indented S-expressions; --compact for one line)
     //   check    report syntax errors only (exit code 1 if any)
-    //   run      execute a script (--timeout ms, --max-steps n)
+    //   run      execute one or more scripts, then timers (--timeout ms, --max-steps n, --time, --virtual-time)
     //   repl     interactive prompt that evaluates each line (--ast prints syntax trees instead)
     internal static class Program
     {
@@ -46,7 +46,7 @@ namespace HomeScript.Cli
                     "ast" => WithSource(rest, source => Ast(source, compact: rest.Contains("--compact"))),
                     "check" => WithSource(rest, Check),
                     "repl" => rest.Contains("--ast") ? AstRepl() : Repl(rest),
-                    "run" => WithSource(rest, source => Run(source, rest)),
+                    "run" => Run(rest),
                     _ => Unknown(command)
                 };
             }
@@ -59,9 +59,10 @@ namespace HomeScript.Cli
 
         private static void PrintUsage()
         {
-            Console.WriteLine("HomeScript 0.2 - JavaScript engine for HomeNet");
+            Console.WriteLine("HomeScript 0.3 - JavaScript engine for HomeNet");
             Console.WriteLine();
             Console.WriteLine("Usage: homescript <command> [file | -e \"code\"] [options]");
+            Console.WriteLine("       homescript run a.js b.js ...   (files share one global, like <script> tags)");
             Console.WriteLine();
             Console.WriteLine("Commands:");
             Console.WriteLine("  tokens   Print the token stream with line:column positions");
@@ -73,6 +74,8 @@ namespace HomeScript.Cli
             Console.WriteLine("Options for run and repl:");
             Console.WriteLine("  --timeout <ms>     Stop a script that runs longer than this");
             Console.WriteLine("  --max-steps <n>    Stop a script after about n statements/iterations/calls");
+            Console.WriteLine("  --time             (run) Print parse/run times per file and for the timer loop");
+            Console.WriteLine("  --virtual-time     (run) Fire timers without waiting for their delay");
         }
 
         private static int Unknown(string command)
@@ -112,12 +115,77 @@ namespace HomeScript.Cli
             return engine;
         }
 
-        private static int Run(SourceText source, string[] args)
+        // run a.js [b.js ...] or run -e "code". Several files share one global object and run in order, like
+        // <script> tags: an uncaught error in one file is reported and the next file still runs. Afterwards the
+        // timer loop runs until no timers are left. --time prints how long each phase took.
+        private static int Run(string[] args)
         {
-            ParseResult parsed = Parser.Parse(source);
-            if (parsed.HasErrors) return PrintDiagnostics(source, parsed.Diagnostics);
+            List<SourceText>? sources = CollectSources(args);
+            if (sources == null) return 2;
+            bool time = args.Contains("--time");
             JsEngine engine = CreateEngine(args);
-            return Execute(engine, () => engine.Execute(parsed), printResult: false);
+            var loop = new HostEventLoop(engine, virtualTime: args.Contains("--virtual-time"));
+            loop.Install();
+
+            int exitCode = 0;
+            var total = System.Diagnostics.Stopwatch.StartNew();
+            foreach (SourceText source in sources)
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                ParseResult parsed = Parser.Parse(source);
+                double parseMs = watch.Elapsed.TotalMilliseconds;
+                if (parsed.HasErrors)
+                {
+                    PrintDiagnostics(source, parsed.Diagnostics);
+                    exitCode = 1;
+                    continue;
+                }
+                watch.Restart();
+                int code = Execute(engine, () => engine.Execute(parsed), printResult: false);
+                if (time) WriteTiming($"{source.FileName}: parse {parseMs:0} ms, run {watch.Elapsed.TotalMilliseconds:0} ms");
+                if (code == 3) return 3;
+                if (code != 0) exitCode = code;
+            }
+
+            var loopWatch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                loop.Run(ex => { WriteError(JsEngine.FormatUncaught(ex)); exitCode = 1; });
+            }
+            catch (ExecutionLimitException ex)
+            {
+                WriteError("Stopped: " + ex.Message);
+                return 3;
+            }
+            if (time)
+            {
+                WriteTiming($"timers: {loop.FiredCount} fired, {loopWatch.Elapsed.TotalMilliseconds:0} ms");
+                WriteTiming($"total: {total.Elapsed.TotalMilliseconds:0} ms");
+            }
+            return exitCode;
+        }
+
+        private static void WriteTiming(string text)
+        {
+            ConsoleColor previous = Console.ForegroundColor;
+            Console.ForegroundColor = ConsoleColor.DarkGray;
+            Console.Error.WriteLine("[time] " + text);
+            Console.ForegroundColor = previous;
+        }
+
+        private static List<SourceText>? CollectSources(string[] args)
+        {
+            var positional = new List<string>();
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] is "--timeout" or "--max-steps") i++;
+                else if (!args[i].StartsWith("--", StringComparison.Ordinal)) positional.Add(args[i]);
+            }
+            if (positional.Count >= 2 && positional[0] == "-e") return new List<SourceText> { new SourceText(positional[1], "<eval>") };
+            if (positional.Count >= 1 && positional[0] != "-e")
+                return positional.Select(path => new SourceText(File.ReadAllText(path), Path.GetFileName(path))).ToList();
+            Console.Error.WriteLine("homescript: expected a file name or -e \"code\".");
+            return null;
         }
 
         // Runs script code and reports uncaught errors and limit stops. Exit codes: 0 ok, 1 error, 3 limit.

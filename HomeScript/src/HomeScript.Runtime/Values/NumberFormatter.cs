@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace HomeScript.Runtime
@@ -43,6 +44,134 @@ namespace HomeScript.Runtime
                 sb.Append(digits[0]);
                 if (k > 1) sb.Append('.').Append(digits, 1, k - 1);
                 sb.Append('e').Append(e >= 0 ? '+' : '-').Append(Math.Abs(e).ToString(CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+
+        // ------------------------------------------------------------------ toFixed / toExponential / toPrecision
+        // These need exact decimal arithmetic (1.005.toFixed(2) is "1.00" because the double is slightly below
+        // 1.005), so they work on the double's exact binary value with BigInteger.
+
+        private static (BigInteger Mantissa, int Exponent) Decompose(double x)
+        {
+            long bits = BitConverter.DoubleToInt64Bits(x);
+            int exp = (int)((bits >> 52) & 0x7FF);
+            long frac = bits & 0xFFFFFFFFFFFFFL;
+            if (exp == 0) exp = 1;
+            else frac |= 1L << 52;
+            return (frac, exp - 1075);
+        }
+
+        // round-half-up(x * 10^p), exactly.
+        private static BigInteger ScaledRound(double x, int p)
+        {
+            (BigInteger m, int q) = Decompose(x);
+            BigInteger num = m, den = BigInteger.One;
+            if (q > 0) num <<= q;
+            else den <<= -q;
+            if (p > 0) num *= BigInteger.Pow(10, p);
+            else den *= BigInteger.Pow(10, -p);
+            return BigInteger.Divide(2 * num + den, 2 * den);
+        }
+
+        // Digits n (with exactly digitCount digits) and exponent e so that n * 10^(e - digitCount + 1) is closest to x.
+        private static (string Digits, int Exponent) RoundToDigits(double x, int digitCount)
+        {
+            int e = (int)Math.Floor(Math.Log10(x));
+            BigInteger low = BigInteger.Pow(10, digitCount - 1), high = low * 10;
+            for (int guard = 0; guard < 4; guard++)
+            {
+                BigInteger n = ScaledRound(x, digitCount - 1 - e);
+                if (n >= high) e++;
+                else if (n < low) e--;
+                else return (n.ToString(CultureInfo.InvariantCulture), e);
+            }
+            BigInteger last = ScaledRound(x, digitCount - 1 - e);
+            return (last.ToString(CultureInfo.InvariantCulture), e);
+        }
+
+        public static string ToFixed(double x, int fractionDigits)
+        {
+            if (double.IsNaN(x)) return "NaN";
+            if (Math.Abs(x) >= 1e21 || double.IsInfinity(x)) return ToJsString(x);
+            bool negative = x < 0;
+            x = Math.Abs(x);
+            string digits = ScaledRound(x, fractionDigits).ToString(CultureInfo.InvariantCulture);
+            if (fractionDigits > 0)
+            {
+                if (digits.Length <= fractionDigits) digits = new string('0', fractionDigits + 1 - digits.Length) + digits;
+                digits = digits.Insert(digits.Length - fractionDigits, ".");
+            }
+            return negative ? "-" + digits : digits;
+        }
+
+        public static string ToExponential(double x, int? fractionDigits)
+        {
+            if (double.IsNaN(x)) return "NaN";
+            if (double.IsInfinity(x)) return x > 0 ? "Infinity" : "-Infinity";
+            bool negative = x < 0;
+            x = Math.Abs(x);
+            string digits;
+            int e;
+            if (x == 0)
+            {
+                digits = new string('0', (fractionDigits ?? 0) + 1);
+                e = 0;
+            }
+            else if (fractionDigits == null)
+            {
+                (digits, int n) = ShortestDigits(x);
+                e = n - 1;
+            }
+            else
+            {
+                (digits, e) = RoundToDigits(x, fractionDigits.Value + 1);
+            }
+            var sb = new StringBuilder();
+            if (negative) sb.Append('-');
+            sb.Append(digits[0]);
+            if (digits.Length > 1) sb.Append('.').Append(digits, 1, digits.Length - 1);
+            sb.Append('e').Append(e >= 0 ? '+' : '-').Append(Math.Abs(e).ToString(CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
+        public static string ToPrecision(double x, int precision)
+        {
+            if (double.IsNaN(x)) return "NaN";
+            if (double.IsInfinity(x)) return x > 0 ? "Infinity" : "-Infinity";
+            bool negative = x < 0;
+            x = Math.Abs(x);
+            string digits;
+            int e;
+            if (x == 0)
+            {
+                digits = new string('0', precision);
+                e = 0;
+            }
+            else
+            {
+                (digits, e) = RoundToDigits(x, precision);
+            }
+
+            var sb = new StringBuilder();
+            if (negative) sb.Append('-');
+            if (e < -6 || e >= precision)
+            {
+                sb.Append(digits[0]);
+                if (precision > 1) sb.Append('.').Append(digits, 1, digits.Length - 1);
+                sb.Append('e').Append(e >= 0 ? '+' : '-').Append(Math.Abs(e).ToString(CultureInfo.InvariantCulture));
+            }
+            else if (e == precision - 1)
+            {
+                sb.Append(digits);
+            }
+            else if (e >= 0)
+            {
+                sb.Append(digits, 0, e + 1).Append('.').Append(digits, e + 1, digits.Length - e - 1);
+            }
+            else
+            {
+                sb.Append("0.").Append('0', -(e + 1)).Append(digits);
             }
             return sb.ToString();
         }

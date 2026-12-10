@@ -11,20 +11,20 @@ namespace HomeScript.Runtime.Builtins
             var booleanProto = new JsPrimitiveObject(realm.ObjectPrototype, JsValue.False);
 
             NativeFunction stringCtor = realm.CreateFunction("String", 1,
-                (thisValue, args) => args.Length == 0 ? JsValue.EmptyString : TypeConverter.ToString(realm, args[0]),
-                (args, newTarget) => new JsPrimitiveObject(stringProto, args.Length == 0 ? JsValue.EmptyString : TypeConverter.ToString(realm, args[0])));
+                (thisValue, args) => args.Length == 0 ? JsValue.EmptyString : args[0].IsSymbol ? args[0].AsSymbol.ToString() : TypeConverter.ToString(realm, args[0]),
+                (args, newTarget) => new JsPrimitiveObject(realm.PrototypeFromConstructor(newTarget, stringProto), args.Length == 0 ? JsValue.EmptyString : TypeConverter.ToString(realm, args[0])));
             ObjectBuiltins.LinkConstructor(stringCtor, stringProto);
             realm.GlobalObject.DefineData("String", stringCtor);
 
             NativeFunction numberCtor = realm.CreateFunction("Number", 1,
                 (thisValue, args) => args.Length == 0 ? 0 : TypeConverter.ToNumber(realm, args[0]),
-                (args, newTarget) => new JsPrimitiveObject(numberProto, args.Length == 0 ? 0 : TypeConverter.ToNumber(realm, args[0])));
+                (args, newTarget) => new JsPrimitiveObject(realm.PrototypeFromConstructor(newTarget, numberProto), args.Length == 0 ? 0 : TypeConverter.ToNumber(realm, args[0])));
             ObjectBuiltins.LinkConstructor(numberCtor, numberProto);
             realm.GlobalObject.DefineData("Number", numberCtor);
 
             NativeFunction booleanCtor = realm.CreateFunction("Boolean", 1,
                 (thisValue, args) => TypeConverter.ToBoolean(Realm.Arg(args, 0)),
-                (args, newTarget) => new JsPrimitiveObject(booleanProto, TypeConverter.ToBoolean(Realm.Arg(args, 0))));
+                (args, newTarget) => new JsPrimitiveObject(realm.PrototypeFromConstructor(newTarget, booleanProto), TypeConverter.ToBoolean(Realm.Arg(args, 0))));
             ObjectBuiltins.LinkConstructor(booleanCtor, booleanProto);
             realm.GlobalObject.DefineData("Boolean", booleanCtor);
 
@@ -49,7 +49,7 @@ namespace HomeScript.Runtime.Builtins
         }
 
         // thisNumberValue / thisStringValue / thisBooleanValue
-        private static JsValue ThisPrimitive(Realm realm, JsValue thisValue, JsValueType type, string name)
+        internal static JsValue ThisPrimitive(Realm realm, JsValue thisValue, JsValueType type, string name)
         {
             if (thisValue.Type == type) return thisValue;
             if (thisValue.IsObject && thisValue.AsObject is JsPrimitiveObject p && p.PrimitiveValue.Type == type) return p.PrimitiveValue;

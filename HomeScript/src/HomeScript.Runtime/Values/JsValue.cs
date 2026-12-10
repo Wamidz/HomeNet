@@ -9,6 +9,7 @@ namespace HomeScript.Runtime
         Boolean,
         Number,
         String,
+        Symbol,
         Object
     }
 
@@ -45,12 +46,14 @@ namespace HomeScript.Runtime
         public static JsValue FromBoolean(bool value) => value ? True : False;
         public static JsValue FromString(string value) => new JsValue(JsValueType.String, 0, value);
         public static JsValue FromObject(JsObject value) => new JsValue(JsValueType.Object, 0, value);
+        public static JsValue FromSymbol(JsSymbol value) => new JsValue(JsValueType.Symbol, 0, value);
 
         public static implicit operator JsValue(double value) => FromNumber(value);
         public static implicit operator JsValue(int value) => FromNumber(value);
         public static implicit operator JsValue(bool value) => FromBoolean(value);
         public static implicit operator JsValue(string value) => FromString(value);
         public static implicit operator JsValue(JsObject value) => value == null ? Null : FromObject(value);
+        public static implicit operator JsValue(JsSymbol value) => FromSymbol(value);
 
         public bool IsUndefined => Type == JsValueType.Undefined;
         public bool IsNull => Type == JsValueType.Null;
@@ -58,6 +61,7 @@ namespace HomeScript.Runtime
         public bool IsBoolean => Type == JsValueType.Boolean;
         public bool IsNumber => Type == JsValueType.Number;
         public bool IsString => Type == JsValueType.String;
+        public bool IsSymbol => Type == JsValueType.Symbol;
         public bool IsObject => Type == JsValueType.Object;
         public bool IsFunction => _ref is JsFunction;
 
@@ -65,6 +69,7 @@ namespace HomeScript.Runtime
         public double AsNumber => _number;
         public string AsString => (string)_ref!;
         public JsObject AsObject => (JsObject)_ref!;
+        public JsSymbol AsSymbol => (JsSymbol)_ref!;
         public JsFunction? AsFunction => _ref as JsFunction;
         public T? As<T>() where T : JsObject => _ref as T;
 
@@ -88,7 +93,7 @@ namespace HomeScript.Runtime
         {
             JsValueType.Number => _number.GetHashCode(),
             JsValueType.Boolean => _number.GetHashCode(),
-            JsValueType.String or JsValueType.Object => _ref!.GetHashCode(),
+            JsValueType.String or JsValueType.Object or JsValueType.Symbol => _ref!.GetHashCode(),
             _ => (int)Type
         };
 

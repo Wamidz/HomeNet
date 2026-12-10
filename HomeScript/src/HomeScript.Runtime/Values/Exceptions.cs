@@ -43,6 +43,18 @@ namespace HomeScript.Runtime
         }
     }
 
+    // Thrown from value-level code that has no realm at hand (type conversions, array length checks). The
+    // interpreter turns it into a real JS error of the given type, catchable by scripts like any other throw.
+    public class JsErrorSignal : Exception
+    {
+        public ErrorType ErrorType { get; }
+
+        public JsErrorSignal(ErrorType type, string message) : base(message)
+        {
+            ErrorType = type;
+        }
+    }
+
     public enum LimitKind
     {
         Steps,

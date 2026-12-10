@@ -110,22 +110,27 @@ namespace HomeScript.Runtime.Interpreter
             RunAsHost(() => function.Call(thisValue, arguments));
 
         // Limits are measured from the outermost host entry; nested entries (a native calling back in) share them.
+        // When the outermost entry finishes, queued promise jobs run (still under the same limits).
         private JsValue RunAsHost(Func<JsValue> action)
         {
+            Realm? savedRealm = Realm.CurrentRealm;
             if (_hostDepth == 0)
             {
                 _steps = 0;
                 _deadlineTicks = Limits.Timeout.HasValue ? Stopwatch.GetTimestamp() + (long)(Limits.Timeout.Value.TotalSeconds * Stopwatch.Frequency) : long.MaxValue;
                 Limits.CancellationToken.ThrowIfCancellationRequested();
             }
+            Realm.CurrentRealm = Realm;
             _hostDepth++;
             try
             {
-                return action();
+                JsValue result = action();
+                if (_hostDepth == 1) Realm.RunJobs();
+                return result;
             }
-            catch (RangeErrorSignal signal)
+            catch (JsErrorSignal signal)
             {
-                throw Realm.RangeError(signal.Message);
+                throw new JavaScriptException(Realm.CreateError(signal.ErrorType, signal.Message));
             }
             catch (OperationCanceledException)
             {
@@ -134,6 +139,7 @@ namespace HomeScript.Runtime.Interpreter
             finally
             {
                 _hostDepth--;
+                Realm.CurrentRealm = savedRealm;
                 if (_hostDepth == 0)
                 {
                     _callDepth = 0;
@@ -141,6 +147,9 @@ namespace HomeScript.Runtime.Interpreter
                 }
             }
         }
+
+        // Runs queued promise jobs from the host (for hosts that queue work outside a script run).
+        public void RunJobs() => RunAsHost(() => JsValue.Undefined);
 
         private void InstantiateGlobalDeclarations(FunctionScopeInfo info)
         {
@@ -421,7 +430,9 @@ namespace HomeScript.Runtime.Interpreter
                 FunctionScopeInfo info = function.Info;
                 if (info.UsesArguments && function.Kind != FunctionKind.Arrow)
                 {
-                    env.CreateBinding("arguments", new JsArguments(Realm.ObjectPrototype, arguments), mutable: true, initialized: true);
+                    var argumentsObject = new JsArguments(Realm.ObjectPrototype, arguments);
+                    argumentsObject.DefineData(JsSymbol.Iterator, Realm.ArrayValuesFunction);
+                    env.CreateBinding("arguments", argumentsObject, mutable: true, initialized: true);
                 }
 
                 BindParameters(function, env, arguments);
@@ -494,42 +505,9 @@ namespace HomeScript.Runtime.Interpreter
             }
         }
 
-        // Spread, for-of: arrays (live length), strings (by code point) and array-likes made by the engine.
-        // The full iterator protocol (Symbol.iterator) arrives with symbols in a later milestone.
-        private IEnumerable<JsValue> IterateValues(JsValue value, Node site)
-        {
-            if (value.IsString)
-            {
-                string s = value.AsString;
-                for (int i = 0; i < s.Length; i++)
-                {
-                    if (char.IsHighSurrogate(s[i]) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
-                    {
-                        yield return s.Substring(i, 2);
-                        i++;
-                    }
-                    else
-                    {
-                        yield return s[i].ToString();
-                    }
-                }
-                yield break;
-            }
-
-            if (value.IsObject && value.AsObject is JsArray array)
-            {
-                for (uint i = 0; i < array.Length; i++) yield return array.GetIndex(i);
-                yield break;
-            }
-
-            if (value.IsObject && value.AsObject is JsPrimitiveObject { PrimitiveValue.IsString: true } wrapper)
-            {
-                foreach (JsValue v in IterateValues(wrapper.PrimitiveValue, site)) yield return v;
-                yield break;
-            }
-
-            throw Realm.TypeError($"{Describe(site)} is not iterable");
-        }
+        // Spread and argument lists: every value of an iterable (fast paths for plain arrays and strings).
+        private IEnumerable<JsValue> IterateValues(JsValue value, Node site) =>
+            Builtins.IteratorBuiltins.Iterate(Realm, value, () => Describe(site));
 
         // Short source text of an expression for error messages ("foo.bar is not a function").
         private string Describe(Node node)

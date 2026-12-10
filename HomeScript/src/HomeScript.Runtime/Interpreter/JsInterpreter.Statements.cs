@@ -236,7 +236,7 @@ namespace HomeScript.Runtime.Interpreter
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (JsObject? o = obj; o != null; o = o.Prototype)
             {
-                foreach (string key in o.OwnKeys().ToList())
+                foreach (string key in o.OwnStringKeys().ToList())
                 {
                     if (!seen.Add(key)) continue;
                     PropertyDescriptor? desc = o.GetOwnProperty(key);
@@ -249,11 +249,49 @@ namespace HomeScript.Runtime.Interpreter
         private Completion ExecuteForOf(ForOfStatement fo, Environment env, string[] labels)
         {
             JsValue iterable = Evaluate(fo.Right, env);
-            foreach (JsValue value in IterateValues(iterable, fo.Right))
+
+            // Plain arrays and strings: walk them directly (no iterator objects, nothing to close)
+            if (Builtins.IteratorBuiltins.IsPlainArrayIteration(Realm, iterable, out JsArray array))
+            {
+                for (uint i = 0; i < array.Length; i++)
+                {
+                    Step();
+                    Environment iterEnv = BindForTarget(fo.Left, array.GetIndex(i), env);
+                    if (!ContinueLoop(Execute(fo.Body, iterEnv), labels, out Completion exit)) return exit;
+                }
+                return Completion.Normal;
+            }
+            if (Builtins.IteratorBuiltins.IsPlainStringIteration(Realm, iterable, out string text))
+            {
+                foreach (JsValue ch in Builtins.IteratorBuiltins.StringCodePoints(text))
+                {
+                    Step();
+                    Environment iterEnv = BindForTarget(fo.Left, ch, env);
+                    if (!ContinueLoop(Execute(fo.Body, iterEnv), labels, out Completion exit)) return exit;
+                }
+                return Completion.Normal;
+            }
+
+            Builtins.IteratorRecord record = Builtins.IteratorBuiltins.GetIterator(Realm, iterable, () => Describe(fo.Right));
+            while (record.TryStep(out JsValue value))
             {
                 Step();
-                Environment iterEnv = BindForTarget(fo.Left, value, env);
-                if (!ContinueLoop(Execute(fo.Body, iterEnv), labels, out Completion exit)) return exit;
+                Completion c;
+                try
+                {
+                    Environment iterEnv = BindForTarget(fo.Left, value, env);
+                    c = Execute(fo.Body, iterEnv);
+                }
+                catch (Exception ex) when (Realm.IsCatchable(ex))
+                {
+                    record.CloseSuppressed();
+                    throw;
+                }
+                if (!ContinueLoop(c, labels, out Completion exit))
+                {
+                    record.Close(); // break, return or an outer continue: the iterator is told we stopped early
+                    return exit;
+                }
             }
             return Completion.Normal;
         }
@@ -388,14 +426,9 @@ namespace HomeScript.Runtime.Interpreter
             return result;
         }
 
-        private static bool IsCatchable(Exception ex) => ex is JavaScriptException || ex is RangeErrorSignal;
+        private static bool IsCatchable(Exception ex) => Realm.IsCatchable(ex);
 
-        private JsValue ToThrownValue(Exception ex) => ex switch
-        {
-            JavaScriptException js => js.Value,
-            RangeErrorSignal r => Realm.CreateError(ErrorType.RangeError, r.Message),
-            _ => throw ex
-        };
+        private JsValue ToThrownValue(Exception ex) => Realm.ThrownValue(ex);
 
         private Completion ExecuteCatch(CatchClause handler, JsValue thrown, Environment env)
         {

@@ -96,7 +96,7 @@ namespace HomeScript.Runtime.Interpreter
                 JsValueType.Number => a.AsNumber == b.AsNumber, // NaN != NaN, 0 == -0
                 JsValueType.Boolean => a.AsBoolean == b.AsBoolean,
                 JsValueType.String => string.Equals(a.AsString, b.AsString, StringComparison.Ordinal),
-                _ => ReferenceEquals(a.AsObject, b.AsObject)
+                _ => a.Equals(b) // objects and symbols: identity
             };
         }
 
@@ -173,12 +173,26 @@ namespace HomeScript.Runtime.Interpreter
             return target.AsObject.HasProperty(TypeConverter.ToPropertyKey(realm, key));
         }
 
+        // InstanceofOperator: Symbol.hasInstance first, then OrdinaryHasInstance.
         public static bool InstanceOf(Realm realm, JsValue value, JsValue target)
         {
-            if (!target.IsObject || target.AsObject is not JsFunction fn)
+            if (!target.IsObject) throw realm.TypeError("Right-hand side of 'instanceof' is not an object");
+            JsValue handler = target.AsObject.Get(JsSymbol.HasInstance.Key);
+            if (!handler.IsNullish && !(handler.AsFunction is { } h && realm.Intrinsics.TryGetValue("%FunctionHasInstance%", out JsObject? intrinsic) && ReferenceEquals(h, intrinsic)))
+            {
+                JsFunction fnHandler = realm.RequireFunction(handler, "Symbol.hasInstance");
+                return TypeConverter.ToBoolean(fnHandler.Call(target, new[] { value }));
+            }
+            if (target.AsObject is not JsFunction)
             {
                 throw realm.TypeError("Right-hand side of 'instanceof' is not callable");
             }
+            return OrdinaryHasInstance(realm, target, value);
+        }
+
+        public static bool OrdinaryHasInstance(Realm realm, JsValue target, JsValue value)
+        {
+            if (target.AsFunction is not { } fn) return false;
             while (fn is BoundFunction bound) fn = bound.Target;
             if (!value.IsObject) return false;
 

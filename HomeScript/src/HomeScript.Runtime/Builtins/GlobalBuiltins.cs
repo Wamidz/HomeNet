@@ -16,9 +16,17 @@ namespace HomeScript.Runtime.Builtins
 
             realm.DefineMethod(global, "isNaN", 1, (t, args) => double.IsNaN(TypeConverter.ToNumber(realm, Realm.Arg(args, 0))));
             realm.DefineMethod(global, "isFinite", 1, (t, args) => double.IsFinite(TypeConverter.ToNumber(realm, Realm.Arg(args, 0))));
-            realm.DefineMethod(global, "parseFloat", 1, (t, args) => ParseFloat(TypeConverter.ToString(realm, Realm.Arg(args, 0))));
-            realm.DefineMethod(global, "parseInt", 2, (t, args) =>
-                ParseInt(TypeConverter.ToString(realm, Realm.Arg(args, 0)), TypeConverter.ToInt32(TypeConverter.ToNumber(realm, Realm.Arg(args, 1)))));
+            // Number.parseFloat === parseFloat, as the spec requires
+            JsObject number = realm.GlobalObject.Get("Number").AsObject;
+            global.DefineData("parseFloat", number.Get("parseFloat"));
+            global.DefineData("parseInt", number.Get("parseInt"));
+
+            realm.DefineMethod(global, "encodeURIComponent", 1, (t, args) => UriCoding.Encode(realm, TypeConverter.ToString(realm, Realm.Arg(args, 0)), UriCoding.UnreservedComponent));
+            realm.DefineMethod(global, "encodeURI", 1, (t, args) => UriCoding.Encode(realm, TypeConverter.ToString(realm, Realm.Arg(args, 0)), UriCoding.UnreservedUri));
+            realm.DefineMethod(global, "decodeURIComponent", 1, (t, args) => UriCoding.Decode(realm, TypeConverter.ToString(realm, Realm.Arg(args, 0)), string.Empty));
+            realm.DefineMethod(global, "decodeURI", 1, (t, args) => UriCoding.Decode(realm, TypeConverter.ToString(realm, Realm.Arg(args, 0)), ";/?:@&=+$,#"));
+            realm.DefineMethod(global, "escape", 1, (t, args) => UriCoding.Escape(TypeConverter.ToString(realm, Realm.Arg(args, 0))));
+            realm.DefineMethod(global, "unescape", 1, (t, args) => UriCoding.Unescape(TypeConverter.ToString(realm, Realm.Arg(args, 0))));
 
             JsObject console = realm.CreateObject();
             global.DefineData("console", console);
@@ -94,9 +102,8 @@ namespace HomeScript.Runtime.Builtins
 
         public static double ParseFloat(string input)
         {
-            string s = input.TrimStart();
+            string s = TypeConverter.TrimJsWhitespace(input);
             int i = 0;
-            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
             int start = i;
             if (i < s.Length && (s[i] == '+' || s[i] == '-')) i++;
             if (string.CompareOrdinal(s, i, "Infinity", 0, 8) == 0) return s[start] == '-' ? double.NegativeInfinity : double.PositiveInfinity;
