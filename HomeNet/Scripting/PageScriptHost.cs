@@ -562,6 +562,14 @@ namespace HomeNet.Scripting
             }, token);
         }
 
+        // IPageDomHost: an image a script gave a src. The page's renderer downloads and caches pictures itself, so
+        // the load event comes right away for http(s) and data: URLs instead of fetching every picture twice.
+        public void LoadImage(DomNode element, string url, Action<bool> completed)
+        {
+            bool ok = Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == "data" || uri.Scheme == "blob");
+            Post(() => completed(ok));
+        }
+
         private async Task RunWhenDownloadedAsync(PageScript script, CancellationToken token)
         {
             string? code = await script.Download!.ConfigureAwait(false);

@@ -454,6 +454,8 @@ namespace HomeNet.Parsing
             bool sizedByRow = ctx.RowItem;
             childCtx.RowItem = false;
 
+            if (TryRenderAspectBox(node, target, childCtx, styles, sizedByRow)) return;
+
             RowLayout row = GetRowLayout(node, styles);
             bool isList = tag == "ul" || tag == "ol" || tag == "menu" || tag == "dir";
 
@@ -1097,7 +1099,7 @@ namespace HomeNet.Parsing
         // Decides whether an element lays out its children in a row (or a grid). Null means normal block flow.
         private RowLayout GetRowLayout(DomNode node, Dictionary<string, string> styles)
         {
-            if (!node.IsElement || NonRowTags.Contains(node.TagName) || styles == null) return null;
+            if (!node.IsElement || (NonRowTags.Contains(node.TagName) && !IsRichButton(node)) || styles == null) return null;
 
             string display = GetDisplay(styles);
             var layout = new RowLayout();
@@ -1581,7 +1583,7 @@ namespace HomeNet.Parsing
 
             itemCtx.RowItem = false;
             var paragraph = new Paragraph { Margin = new Thickness(0) };
-            if (node.IsElement && !AtomicInlineTags.Contains(node.TagName))
+            if (node.IsElement && !IsAtomicInline(node))
             {
                 // The item's box goes on the paragraph, so RenderInline must not add it again as spacing
                 Dictionary<string, string> styles = GetStyles(node);
@@ -2084,7 +2086,7 @@ namespace HomeNet.Parsing
         // border or vertical padding becomes a Border (padding, corner radius) holding a TextBlock with its content.
         private bool TryRenderInlineBox(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
         {
-            if (!node.IsElement || AtomicInlineTags.Contains(node.TagName) || ctx.Depth > MaxRenderDepth - 10) return false;
+            if (!node.IsElement || IsAtomicInline(node) || ctx.Depth > MaxRenderDepth - 10) return false;
 
             Dictionary<string, string> styles = GetStyles(node);
             string display = GetDisplay(styles);
@@ -2124,6 +2126,7 @@ namespace HomeNet.Parsing
                 Margin = new Thickness(margin.Left, 0, margin.Right, 0)
             };
 
+            RenderedNode.HookEmbedded(box);
             target.Add(new InlineUIContainer(box) { BaselineAlignment = BaselineAlignment.Center });
             state.HasContent = true;
             state.LastWasSpace = false;
@@ -2139,6 +2142,286 @@ namespace HomeNet.Parsing
             string first = CssParser.SplitWhitespaceTopLevel(value.Split('/')[0]).FirstOrDefault();
             double? radius = first != null && !first.EndsWith("%") ? ParseCssLength(first, em, allowPercent: false) : null;
             return Math.Max(0, Math.Min(radius ?? 0, 200));
+        }
+
+        #endregion
+
+        #region Aspect-ratio boxes
+
+        // The intrinsic-ratio box of app UIs (cards, posters, thumbnails): an element holding an empty "padder" whose
+        // padding-bottom is a percentage of the width, with the real content absolutely positioned on top of it.
+        // FlowDocument has no absolute positioning, so the box becomes one AspectRatioPanel whose height follows its
+        // width, and each layer (the padder's own content, then every absolute child) is stacked on it in order.
+        // An element with aspect-ratio and no content in the normal flow is drawn the same way.
+        private bool TryRenderAspectBox(DomNode node, BlockCollection target, RenderContext ctx, Dictionary<string, string> styles, bool sizedByRow)
+        {
+            if (!TryGetAspectLayers(node, styles, out double ratio, out DomNode padder, out List<DomNode> layers)) return false;
+
+            var container = new BlockUIContainer { Margin = new Thickness(0) };
+            ApplyBlockDefaults(node, container, ctx);
+            ApplyTextStyles(container, styles, ctx);
+            ApplyBoxStyles(container, styles, ctx);
+            if (!sizedByRow) ApplyWidthConstraint(container, styles, ctx);
+            RenderContext inner = ctx.Derive();
+            ShrinkAvailableWidth(inner, container);
+
+            var panel = new AspectRatioPanel
+            {
+                Ratio = ratio,
+                FallbackWidth = inner.AvailableWidth,
+                ClipToBounds = true
+            };
+            RenderedNode.SetNode(panel, node);
+            Brush background = ParseBackground(styles);
+            if (background != null) panel.Background = background;
+            ApplyBackgroundImage(styles, brush => panel.Background = brush);
+            if (IsInsideClickable(node) || ctx.LinkHref != null) panel.Cursor = Cursors.Hand;
+
+            foreach (DomNode layer in layers)
+            {
+                panel.Children.Add(BuildAspectLayer(layer, inner, 0, ReferenceEquals(layer, padder)));
+            }
+
+            container.Child = panel;
+            RenderedNode.HookEmbedded(panel);
+            target.Add(container);
+            return true;
+        }
+
+        // ratio = height / width. layers: the padder first (positioned content paints above the normal flow), then
+        // the absolutely positioned children in document order.
+        private bool TryGetAspectLayers(DomNode node, Dictionary<string, string> styles, out double ratio, out DomNode padder, out List<DomNode> layers)
+        {
+            ratio = 0;
+            padder = null;
+            layers = null;
+            if (!node.IsElement || NonRowTags.Contains(node.TagName) || AtomicInlineTags.Contains(node.TagName)) return false;
+
+            double? declared = ParseAspectRatio(GetStyle(styles, "aspect-ratio"));
+            var positioned = new List<DomNode>();
+            foreach (DomNode child in node.Children)
+            {
+                if (child.IsText)
+                {
+                    if (IsCollapsibleWhitespace(child.Text)) continue;
+                    return false;
+                }
+                if (!child.IsElement || ShouldSkip(child)) continue;
+
+                Dictionary<string, string> childStyles = GetStyles(child);
+                if (GetStyle(childStyles, "position")?.Trim().ToLowerInvariant() == "absolute")
+                {
+                    positioned.Add(child);
+                    continue;
+                }
+
+                double? percent = declared.HasValue || padder != null ? null : GetPadderPercent(childStyles);
+                if (!percent.HasValue) return false; // real content in the normal flow: normal layout
+                padder = child;
+                ratio = percent.Value / 100.0;
+            }
+
+            if (padder == null)
+            {
+                if (!declared.HasValue) return false;
+                ratio = declared.Value;
+            }
+            if (ratio < 0.02 || ratio > 10) return false;
+
+            // Only an empty padder (its video iframe isn't drawn): leave no blank hole
+            if (positioned.Count == 0 && padder != null && !padder.Children.Any(c => c.IsElement || !IsCollapsibleWhitespace(c.Text ?? string.Empty))
+                && ParseBackground(styles) == null && GetStyle(styles, "background-image") == null && GetStyle(styles, "background") == null)
+            {
+                return false;
+            }
+
+            layers = new List<DomNode>(positioned.Count + 1);
+            if (padder != null) layers.Add(padder);
+            layers.AddRange(positioned);
+            return true;
+        }
+
+        // padding-bottom (or padding-top) as a percentage of the width, on an element with no height of its own
+        private static double? GetPadderPercent(Dictionary<string, string> styles)
+        {
+            string height = GetStyle(styles, "height")?.Trim();
+            if (!string.IsNullOrEmpty(height) && height != "0" && height != "0px" && height != "auto") return null;
+
+            string bottom = GetStyle(styles, "padding-bottom") ?? GetStyle(styles, "padding-top");
+            if (bottom == null)
+            {
+                string shorthand = GetStyle(styles, "padding");
+                if (shorthand != null)
+                {
+                    List<string> parts = CssParser.SplitWhitespaceTopLevel(shorthand).ToList();
+                    if (parts.Count == 1 || parts.Count == 2) bottom = parts[0];
+                    else if (parts.Count >= 3) bottom = parts[2];
+                }
+            }
+            if (bottom == null || !TryParsePercent(bottom.Trim(), out double percent) || percent <= 0) return null;
+            return percent;
+        }
+
+        // aspect-ratio: 16 / 9, 1.5 or "auto 16/9", as height / width
+        private static double? ParseAspectRatio(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+            string text = value.ToLowerInvariant().Replace("auto", " ").Trim();
+            if (text.Length == 0) return null;
+
+            string[] parts = text.Split('/');
+            if (!double.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double width) || width <= 0) return null;
+            double height = 1;
+            if (parts.Length > 1 && (!double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out height) || height <= 0)) return null;
+            return height / width;
+        }
+
+        // One layer of an aspect box: its background (colour or picture), its text centred the way flexbox would,
+        // and its own positioned or full-size children as further layers on top
+        private FrameworkElement BuildAspectLayer(DomNode node, RenderContext ctx, int depth, bool isPadder)
+        {
+            Dictionary<string, string> styles = GetStyles(node);
+            var layer = new Border
+            {
+                Background = ParseBackground(styles),
+                CornerRadius = new CornerRadius(ParseBorderRadius(styles, ctx.FontSize)),
+                ClipToBounds = true
+            };
+            ApplyBackgroundImage(styles, brush => layer.Background = brush);
+            RenderedNode.SetNode(layer, node);
+            if (node.TagName == "a" && node.HasAttribute("href")) layer.Cursor = Cursors.Hand;
+
+            if (isPadder)
+            {
+                // Its padding is the box's height, not space around the content
+                layer.HorizontalAlignment = HorizontalAlignment.Stretch;
+                layer.VerticalAlignment = VerticalAlignment.Stretch;
+            }
+            else
+            {
+                PlaceAspectLayer(layer, styles, ctx);
+                Thickness padding = new Thickness(0);
+                if (ReadSides(styles, "padding-", ctx.FontSize, ref padding, ctx.AvailableWidth)) layer.Padding = padding;
+            }
+
+            RenderContext inner = ctx.Derive();
+            inner.NoFloaters = true;
+            double? fontSize = ParseFontSize(GetStyle(styles, "font-size"), ctx.FontSize);
+            if (fontSize.HasValue) inner.FontSize = fontSize.Value;
+
+            var text = new TextBlock
+            {
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                FontSize = inner.FontSize
+            };
+            Brush color = ParseCssColor(GetStyle(styles, "color"));
+            if (color != null) text.Foreground = color;
+            string weight = GetStyle(styles, "font-weight")?.Trim().ToLowerInvariant();
+            if (weight == "bold" || weight == "bolder" || (int.TryParse(weight, out int w) && w >= 600)) text.FontWeight = FontWeights.Bold;
+
+            string display = GetDisplay(styles);
+            bool flex = display == "flex" || display == "inline-flex" || display == "grid";
+            string alignItems = GetStyle(styles, "align-items")?.Trim().ToLowerInvariant();
+            string justify = GetStyle(styles, "justify-content")?.Trim().ToLowerInvariant();
+            TextAlignment? textAlign = ParseTextAlign(GetStyle(styles, "text-align"));
+            text.VerticalAlignment = flex && alignItems == "center" ? VerticalAlignment.Center
+                                   : flex && alignItems == "flex-end" ? VerticalAlignment.Bottom
+                                   : VerticalAlignment.Top;
+            if (flex && justify == "center") text.HorizontalAlignment = HorizontalAlignment.Center;
+            else if (flex && (justify == "flex-end" || justify == "end")) text.HorizontalAlignment = HorizontalAlignment.Right;
+            if (textAlign.HasValue) text.TextAlignment = textAlign.Value;
+
+            var grid = new Grid();
+            var state = new InlineState();
+            foreach (DomNode child in node.Children)
+            {
+                if (child.IsElement && !ShouldSkip(child) && depth < 6 && IsAspectSublayer(child))
+                {
+                    grid.Children.Add(BuildAspectLayer(child, inner, depth + 1, false));
+                    continue;
+                }
+                if (child.IsElement && state.HasContent && !ShouldSkip(child) && IsBlockLevel(child))
+                {
+                    text.Inlines.Add(new LineBreak());
+                    state.LastWasSpace = true;
+                }
+                RenderInline(child, text.Inlines, inner, state);
+            }
+            if (state.HasContent)
+            {
+                TrimTrailingWhitespace(text.Inlines);
+                grid.Children.Insert(0, text);
+            }
+
+            layer.Child = grid;
+            return layer;
+        }
+
+        // A child that is a layer of its own: absolutely positioned, or sized to fill its parent
+        private bool IsAspectSublayer(DomNode node)
+        {
+            Dictionary<string, string> styles = GetStyles(node);
+            if (GetStyle(styles, "position")?.Trim().ToLowerInvariant() == "absolute") return true;
+            return GetStyle(styles, "width")?.Trim() == "100%" && GetStyle(styles, "height")?.Trim() == "100%";
+        }
+
+        // top / right / bottom / left (or inset) and width / height of a positioned layer, as WPF alignment and margin
+        private static void PlaceAspectLayer(FrameworkElement layer, Dictionary<string, string> styles, RenderContext ctx)
+        {
+            string[] inset = CssParser.SplitWhitespaceTopLevel(GetStyle(styles, "inset") ?? string.Empty).ToArray();
+            string Side(string name, int index)
+            {
+                string value = GetStyle(styles, name);
+                if (value != null || inset.Length == 0) return value;
+                // inset: 1 to 4 values in top, right, bottom, left order
+                return inset.Length == 1 ? inset[0]
+                     : inset.Length == 2 ? inset[index % 2]
+                     : inset.Length == 3 ? inset[index == 3 ? 1 : index]
+                     : inset[index];
+            }
+            double? Length(string value)
+            {
+                if (value == null || IsAuto(value)) return null;
+                double? length = ParseBoxLength(value, ctx.FontSize, ctx.AvailableWidth);
+                return length ?? (ParseCssLength(value, ctx.FontSize, allowPercent: false) is double negative ? Math.Max(0, negative) : null);
+            }
+
+            double? top = Length(Side("top", 0));
+            double? right = Length(Side("right", 1));
+            double? bottom = Length(Side("bottom", 2));
+            double? left = Length(Side("left", 3));
+            string width = GetStyle(styles, "width")?.Trim();
+            string height = GetStyle(styles, "height")?.Trim();
+
+            if (width == "100%" || (left.HasValue && right.HasValue && width == null)) layer.HorizontalAlignment = HorizontalAlignment.Stretch;
+            else
+            {
+                layer.HorizontalAlignment = right.HasValue && !left.HasValue ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+                double? fixedWidth = ParseBoxLength(width, ctx.FontSize, ctx.AvailableWidth);
+                if (fixedWidth.HasValue) layer.Width = fixedWidth.Value;
+            }
+
+            if (height == "100%" || (top.HasValue && bottom.HasValue && height == null)) layer.VerticalAlignment = VerticalAlignment.Stretch;
+            else
+            {
+                layer.VerticalAlignment = bottom.HasValue && !top.HasValue ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+                double? fixedHeight = height != null && !height.EndsWith("%") ? ParseCssLength(height, ctx.FontSize, allowPercent: false) : null;
+                if (fixedHeight.HasValue && fixedHeight.Value > 0) layer.Height = fixedHeight.Value;
+            }
+
+            layer.Margin = new Thickness(left ?? 0, top ?? 0, right ?? 0, bottom ?? 0);
+        }
+
+        // Inside a button, a link or an element apps mark as an action: the whole box takes clicks
+        private static bool IsInsideClickable(DomNode node)
+        {
+            int steps = 0;
+            for (DomNode current = node; current != null && current.IsElement && steps < 12; current = current.Parent, steps++)
+            {
+                if (current.TagName == "button" || (current.TagName == "a" && current.HasAttribute("href")) || current.HasAttribute("data-action")) return true;
+            }
+            return false;
         }
 
         #endregion
@@ -2481,6 +2764,7 @@ namespace HomeNet.Parsing
                     return;
 
                 case "button":
+                    if (IsRichButton(node)) break;
                     measure.AddAtomic(MeasureText(CollapseWhitespace(node.GetTextContent()).Trim(), ControlFontSize, false) + 28);
                     return;
 
@@ -3043,6 +3327,7 @@ namespace HomeNet.Parsing
                     return;
 
                 case "button":
+                    if (IsRichButton(node)) break; // a card: its content is drawn, clicks on it reach the page's scripts
                     AddButtonElement(node, target, ctx, state);
                     return;
 
@@ -3365,6 +3650,7 @@ namespace HomeNet.Parsing
             if (height > 0) image.Height = height;
             if (!string.IsNullOrWhiteSpace(alt)) image.ToolTip = alt;
 
+            RenderedNode.HookEmbedded(image);
             var container = new InlineUIContainer(image) { BaselineAlignment = BaselineAlignment.Bottom };
             target.Add(container);
             state.HasContent = true;
@@ -4124,9 +4410,25 @@ namespace HomeNet.Parsing
             return clipPath != null && clipPath.Replace(" ", "").StartsWith("inset(50%");
         }
 
+        // Replaced elements (images, form controls) are single boxes on a line, except a rich <button>
+        private bool IsAtomicInline(DomNode node) => AtomicInlineTags.Contains(node.TagName) && !IsRichButton(node);
+
+        // A <button> holding blocks or pictures (app UIs make whole cards buttons: Jellyfin's user and poster cards).
+        // A WPF Button could only show its text, so it is laid out like a <div> instead.
+        private bool IsRichButton(DomNode node)
+        {
+            if (!node.IsElement || node.TagName != "button") return false;
+            foreach (DomNode child in node.Children)
+            {
+                if (!child.IsElement || ShouldSkip(child)) continue;
+                if (child.TagName == "img" || IsBlockLevel(child)) return true;
+            }
+            return false;
+        }
+
         private bool IsBlockLevel(DomNode node)
         {
-            if (!node.IsElement || AtomicInlineTags.Contains(node.TagName)) return false;
+            if (!node.IsElement || IsAtomicInline(node)) return false;
 
             string display = GetDisplay(GetStyles(node));
 

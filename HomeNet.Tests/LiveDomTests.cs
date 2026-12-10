@@ -535,5 +535,27 @@ namespace HomeNet.Tests
             page.Run("console.log(document.getElementById('x'));");
             Assert.Equal("<div id=\"x\" class=\"y\">…</div>", page.Console.Last());
         }
+
+        [Fact]
+        public void New_images_fire_load_or_error_once_their_src_is_set()
+        {
+            var page = new DomTestPage();
+            page.MissingImages.Add("https://example.test/app/missing.png");
+            Assert.Equal("load:https://example.test/app/poster.jpg error onload", page.Eval(@"
+                var log = [];
+                var a = new Image();
+                a.addEventListener('load', function () { log.push('load:' + a.src); });
+                a.src = 'poster.jpg';
+                var b = document.createElement('img');
+                b.onerror = function () { log.push('error'); };
+                b.setAttribute('src', 'missing.png');
+                var c = new Image();
+                c.onload = function () { log.push('onload'); };
+                c.src = 'first.png';
+                c.src = 'second.png';
+                window.__images = log;
+                'started'") == "started" ? page.Eval("__images.join(' ')") : "not started");
+            Assert.Equal(4, page.ImageLoads.Count);
+        }
     }
 }

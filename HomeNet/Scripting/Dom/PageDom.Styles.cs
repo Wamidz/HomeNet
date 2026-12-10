@@ -92,6 +92,26 @@ namespace HomeNet.Scripting.Dom
             });
         }
 
+        // Images whose load / error event is still to come, with the URL it is for
+        private readonly Dictionary<DomNode, string> _imageLoads = new Dictionary<DomNode, string>();
+
+        // Pages preload pictures with new Image() and wait for load before showing them (Jellyfin's lazy posters
+        // set the background-image only then). Detached images load too, like in browsers.
+        private void PrepareImage(DomNode image)
+        {
+            string src = image.GetAttribute("src").Trim();
+            if (src.Length == 0) return;
+            string url = ResolveUrl(src);
+            _imageLoads[image] = url;
+            _host.LoadImage(image, url, ok =>
+            {
+                // The page pointed the image somewhere else meanwhile: that load fires its own event
+                if (!_imageLoads.TryGetValue(image, out string current) || current != url) return;
+                _imageLoads.Remove(image);
+                FireEvent(image, ok ? "load" : "error");
+            });
+        }
+
         private void FinishStylesheetLink(DomNode link, string url, bool ok)
         {
             // The page pointed the link somewhere else meanwhile: that load fires its own event

@@ -21,6 +21,10 @@ namespace HomeNet.Scripting.Dom
         // thread, or completed(null) if it couldn't be loaded, so the element's load / error event can fire.
         void LoadStylesheet(DomNode element, string href, Action<string> completed);
 
+        // An <img> (or new Image()) got a src: calls completed(true) or completed(false) later, as its own task on the
+        // script thread, so the element's load / error event can fire
+        void LoadImage(DomNode element, string url, Action<bool> completed);
+
         // An error thrown by page code that nobody caught (a listener, a callback, an inserted script)
         void ReportError(Exception error);
 
@@ -464,6 +468,7 @@ namespace HomeNet.Scripting.Dom
                 if (name is "href" or "rel" or "media" or "type" or "disabled") _stylesDirty = true;
                 if (element.TagName == "link" && name is "href" or "rel") PrepareStylesheetLink(element);
             }
+            if (element.TagName == "img" && element.Namespace == null && name == "src" && value != null) PrepareImage(element);
             if (_observing) QueueMutation("attributes", element, null, null, null, null, name, old);
 
             if (element.ScriptData is NodeState { Upgraded: true, Definition: { } definition })

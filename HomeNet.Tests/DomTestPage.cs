@@ -25,6 +25,8 @@ namespace HomeNet.Tests
         public Dictionary<string, string> ScriptFiles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public Dictionary<string, string> StyleFiles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public List<string> StylesheetLoads { get; } = new List<string>();
+        public List<string> ImageLoads { get; } = new List<string>();
+        public HashSet<string> MissingImages { get; } = new HashSet<string>(StringComparer.Ordinal);
 
         // The web side: requests scripts made, a stand-in server that answers them, storage and history
         public List<ScriptHttpRequest> Requests { get; } = new List<ScriptHttpRequest>();
@@ -71,6 +73,12 @@ namespace HomeNet.Tests
         {
             if (href != null) StylesheetLoads.Add(href);
             _loop.Post(() => completed(href == null ? string.Empty : StyleFiles.TryGetValue(href, out string? css) ? css : null));
+        }
+
+        void IPageDomHost.LoadImage(DomNode element, string url, Action<bool> completed)
+        {
+            ImageLoads.Add(url);
+            _loop.Post(() => completed(!MissingImages.Contains(url)));
         }
 
         public void ReportError(Exception error) => Errors.Add(Describe(error));

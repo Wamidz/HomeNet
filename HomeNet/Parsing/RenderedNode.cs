@@ -67,11 +67,54 @@ namespace HomeNet.Parsing
             document.AddHandler(ContentElement.MouseLeftButtonUpEvent, new MouseButtonEventHandler(OnMouseLeftButtonUp), handledEventsToo: true);
         }
 
+        // WPF routes mouse events from an element inside a BlockUIContainer / InlineUIContainer (a picture card, an
+        // image, a styled box) up the viewer's visual tree, past the FlowDocument, so the document never hears them.
+        // Those elements get this handler of their own; the shared check below makes sure a click is reported once
+        // even where the event does reach the document as well.
+        public static void HookEmbedded(UIElement element)
+        {
+            element.AddHandler(UIElement.MouseLeftButtonUpEvent, new MouseButtonEventHandler(OnEmbeddedMouseLeftButtonUp), handledEventsToo: true);
+            element.MouseLeftButtonDown += OnEmbeddedMouseLeftButtonDown;
+        }
+
+        // A press on a picture or box would start a text selection in the viewer, which captures the mouse, and the
+        // release would then never reach the element. Controls inside the element keep their own handling.
+        private static void OnEmbeddedMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            for (DependencyObject current = e.OriginalSource as DependencyObject; current != null && !ReferenceEquals(current, sender); current = GetParent(current))
+            {
+                if (current is Hyperlink || current is ButtonBase || current is TextBoxBase || current is PasswordBox || current is Selector) return;
+            }
+            e.Handled = true;
+        }
+
+        private static void OnEmbeddedMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is not DependencyObject element) return;
+            for (DependencyObject current = element; current != null; current = GetParent(current))
+            {
+                if (current is FlowDocument document)
+                {
+                    ReportClick(document, e);
+                    return;
+                }
+            }
+        }
+
         private static void OnMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
         {
-            if (sender is not FlowDocument document) return;
+            if (sender is FlowDocument document) ReportClick(document, e);
+        }
+
+        // The last mouse-up already reported (nested embedded elements and the document can all see the same one)
+        private static System.WeakReference<MouseButtonEventArgs> s_lastReported;
+
+        private static void ReportClick(FlowDocument document, MouseButtonEventArgs e)
+        {
+            if (s_lastReported != null && s_lastReported.TryGetTarget(out MouseButtonEventArgs last) && ReferenceEquals(last, e)) return;
             IDomEventSink sink = (document.GetValue(RouteProperty) as DomEventRoute)?.Sink;
             if (sink == null || e.OriginalSource is not DependencyObject source) return;
+            s_lastReported = new System.WeakReference<MouseButtonEventArgs>(e);
 
             // Links and form controls report their own clicks
             for (DependencyObject current = source; current != null && current is not FlowDocument; current = GetParent(current))
