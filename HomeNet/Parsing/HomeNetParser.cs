@@ -51,7 +51,8 @@ namespace HomeNet.Parsing
             var renderer = new FlowDocumentRenderer(activeRules, onNavigate, page.BaseUrl, cancellationToken, page.ViewportWidth)
             {
                 ImageCache = page.ImageCache,
-                Events = page.Events
+                Events = page.Events,
+                PreviousControls = page.RenderedControls // reuse the text boxes the user may be typing in
             };
             renderer.Render(page.Document, flowDoc);
             page.RenderedControls = renderer.Controls;

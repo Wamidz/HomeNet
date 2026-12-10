@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -105,6 +106,60 @@ namespace HomeNet.Parsing
 
         // The form controls built by the last Render, with their nodes, so the UI can put focus back after a re-render
         public List<KeyValuePair<DomNode, Control>> Controls { get; } = new List<KeyValuePair<DomNode, Control>>();
+
+        // Milestone 7: the text boxes of the previous render, by live node (the node itself on pages without
+        // scripts). A re-render moves them into the new document instead of building new ones, so what the
+        // user typed, the caret, the selection and undo survive (a new PasswordBox used to drop the latest keys).
+        private Dictionary<DomNode, Control> _previousControls;
+        public IEnumerable<KeyValuePair<DomNode, Control>> PreviousControls
+        {
+            set
+            {
+                _previousControls = null;
+                if (value == null) return;
+                _previousControls = new Dictionary<DomNode, Control>();
+                foreach (var pair in value)
+                {
+                    if (pair.Value is TextBox || pair.Value is PasswordBox) _previousControls[pair.Key.ScriptNode ?? pair.Key] = pair.Value;
+                }
+            }
+        }
+
+        // The page value each reused box showed when it was built: a script setting a new value bumps the node's
+        // FormValueSerial, and only then is the box's text replaced
+        private static readonly ConditionalWeakTable<Control, StrongBox<int>> RenderedSerials = new ConditionalWeakTable<Control, StrongBox<int>>();
+
+        private T TakePreviousControl<T>(DomNode node) where T : Control
+        {
+            if (_previousControls == null) return null;
+            DomNode key = node.ScriptNode ?? node;
+            if (!_previousControls.TryGetValue(key, out Control control) || control.GetType() != typeof(T)) return null;
+            _previousControls.Remove(key);
+            switch (LogicalTreeHelper.GetParent(control))
+            {
+                case InlineUIContainer inline: inline.Child = null; break;
+                case BlockUIContainer block: block.Child = null; break;
+                case Panel panel: panel.Children.Remove(control); break;
+                case Decorator decorator: decorator.Child = null; break;
+                case ContentControl content: content.Content = null; break;
+                case null: break;
+                default: return null; // somewhere we can't take it out of: build a new one
+            }
+            return (T)control;
+        }
+
+        // The form a reused box belongs to in the latest render (Enter submits that one, with its current fields)
+        private static readonly ConditionalWeakTable<Control, FormContext> CurrentForms = new ConditionalWeakTable<Control, FormContext>();
+
+        private static FormContext FormOf(Control control, FormContext built) =>
+            CurrentForms.TryGetValue(control, out FormContext current) ? current : built;
+
+        private static bool PageChangedValue(Control control, DomNode node)
+        {
+            bool changed = !RenderedSerials.TryGetValue(control, out StrongBox<int> serial) || serial.Value != node.FormValueSerial;
+            RenderedSerials.AddOrUpdate(control, new StrongBox<int>(node.FormValueSerial));
+            return changed;
+        }
 
         // While the UI restores a control's text or focus after a re-render, the control's handlers stay quiet
         [ThreadStatic] private static bool t_suppressEvents;
@@ -3576,16 +3631,26 @@ namespace HomeNet.Parsing
                     break;
 
                 case "password":
-                    var passwordBox = new PasswordBox
+                    PasswordBox reusedPassword = TakePreviousControl<PasswordBox>(node);
+                    var passwordBox = reusedPassword ?? new PasswordBox
                     {
-                        Width = GetInputWidth(node, ctx.AvailableWidth),
                         MinHeight = 24,
                         VerticalContentAlignment = VerticalAlignment.Center,
                         Padding = new Thickness(4, 1, 4, 1),
                         Margin = new Thickness(2, 1, 2, 1)
                     };
-                    if (!string.IsNullOrEmpty(node.FormValue)) passwordBox.Password = node.FormValue;
+                    passwordBox.Width = GetInputWidth(node, ctx.AvailableWidth);
+                    if (PageChangedValue(passwordBox, node) && passwordBox.Password != (node.FormValue ?? string.Empty))
+                    {
+                        WithEventsSuppressed(() => passwordBox.Password = node.FormValue ?? string.Empty);
+                    }
                     form?.AddField(name, () => passwordBox.Password);
+                    if (form != null) CurrentForms.AddOrUpdate(passwordBox, form);
+                    if (reusedPassword != null)
+                    {
+                        control = passwordBox;
+                        break;
+                    }
                     passwordBox.PasswordChanged += (s, e) =>
                     {
                         if (!SuppressEvents) route?.Sink?.Input(node, passwordBox.Password);
@@ -3596,7 +3661,7 @@ namespace HomeNet.Parsing
                         if (e.Key == Key.Enter && route?.Sink == null)
                         {
                             e.Handled = true;
-                            SubmitForm(form, null, null);
+                            SubmitForm(FormOf(passwordBox, form), null, null);
                         }
                     };
                     control = passwordBox;
@@ -3608,24 +3673,34 @@ namespace HomeNet.Parsing
 
                 default:
                     // text, search, email, url, tel, number, date, ... all become a TextBox
-                    var textBox = new TextBox
+                    TextBox reusedText = TakePreviousControl<TextBox>(node);
+                    var textBox = reusedText ?? new TextBox
                     {
-                        Text = currentValue,
-                        Width = GetInputWidth(node, ctx.AvailableWidth),
                         MinHeight = 24,
                         VerticalContentAlignment = VerticalAlignment.Center,
                         Padding = new Thickness(4, 1, 4, 1),
                         Margin = new Thickness(2, 1, 2, 1)
                     };
+                    textBox.Width = GetInputWidth(node, ctx.AvailableWidth);
+                    if (PageChangedValue(textBox, node) && textBox.Text != currentValue)
+                    {
+                        WithEventsSuppressed(() => textBox.Text = currentValue);
+                    }
                     string placeholder = node.GetAttribute("placeholder");
-                    if (!string.IsNullOrEmpty(placeholder)) textBox.ToolTip = placeholder;
+                    textBox.ToolTip = string.IsNullOrEmpty(placeholder) ? null : placeholder;
                     form?.AddField(name, () => textBox.Text);
+                    if (form != null) CurrentForms.AddOrUpdate(textBox, form);
+                    if (reusedText != null)
+                    {
+                        control = textBox;
+                        break;
+                    }
                     textBox.KeyDown += (s, e) =>
                     {
                         if (e.Key == Key.Enter && route?.Sink == null)
                         {
                             e.Handled = true;
-                            SubmitForm(form, null, null);
+                            SubmitForm(FormOf(textBox, form), null, null);
                         }
                     };
                     HookTextInput(textBox, node);
@@ -3633,13 +3708,33 @@ namespace HomeNet.Parsing
                     break;
             }
 
-            if (node.HasAttribute("disabled")) control.IsEnabled = false;
+            control.IsEnabled = !node.HasAttribute("disabled");
             if (control is Control styled)
             {
                 ApplyControlStyles(styled, node, ctx);
-                HookControl(styled, node);
+                // A reused box keeps the handlers it got when it was built
+                if (RenderedHandlers.TryGetValue(styled, out _)) Controls.Add(new KeyValuePair<DomNode, Control>(node, styled));
+                else HookControl(styled, node);
             }
             AddControl(control, target, state);
+        }
+
+        // Controls whose event handlers are attached (built by this renderer or an earlier one)
+        private static readonly ConditionalWeakTable<Control, object> RenderedHandlers = new ConditionalWeakTable<Control, object>();
+        private static readonly object HandlersAttached = new object();
+
+        private static void WithEventsSuppressed(Action action)
+        {
+            bool before = SuppressEvents;
+            SuppressEvents = true;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                SuppressEvents = before;
+            }
         }
 
         private void AddButtonElement(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
@@ -3721,24 +3816,32 @@ namespace HomeNet.Parsing
             int rows = (int)ParseAttributeNumber(node.GetAttribute("rows"), 2, 1, 200);
             double charWidth = MeasureText("0", ControlFontSize, false);
 
-            var box = new TextBox
+            TextBox reused = TakePreviousControl<TextBox>(node);
+            var box = reused ?? new TextBox
             {
-                Text = text,
                 AcceptsReturn = true,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Width = Math.Min(cols * charWidth + 16, ctx.AvailableWidth),
-                Height = rows * ControlFontSize * 1.25 + 10,
                 Margin = new Thickness(2, 1, 2, 1)
             };
+            box.Width = Math.Min(cols * charWidth + 16, ctx.AvailableWidth);
+            box.Height = rows * ControlFontSize * 1.25 + 10;
+            if (PageChangedValue(box, node) && box.Text != text) WithEventsSuppressed(() => box.Text = text);
 
             ctx.Form?.AddField(node.GetAttribute("name"), () => box.Text);
-            if (node.HasAttribute("disabled")) box.IsEnabled = false;
+            box.IsEnabled = !node.HasAttribute("disabled");
             double? areaWidth = GetCssControlWidth(node, ctx.AvailableWidth);
             if (areaWidth.HasValue) box.Width = areaWidth.Value;
             ApplyControlStyles(box, node, ctx);
-            HookTextInput(box, node);
-            HookControl(box, node);
+            if (reused != null)
+            {
+                Controls.Add(new KeyValuePair<DomNode, Control>(node, box));
+            }
+            else
+            {
+                HookTextInput(box, node);
+                HookControl(box, node);
+            }
             AddControl(box, target, state);
         }
 
@@ -3746,6 +3849,7 @@ namespace HomeNet.Parsing
         private void HookControl(Control control, DomNode node)
         {
             Controls.Add(new KeyValuePair<DomNode, Control>(node, control));
+            RenderedHandlers.AddOrUpdate(control, HandlersAttached);
             DomEventRoute route = _events;
             if (route == null) return;
 
@@ -3775,7 +3879,9 @@ namespace HomeNet.Parsing
             {
                 if ((bool)e.NewValue)
                 {
-                    valueAtFocus = box.Text;
+                    // Focus coming back after a re-render isn't a new edit: keep the value from the real focus,
+                    // so leaving the box later still fires change
+                    if (!SuppressEvents) valueAtFocus = box.Text;
                 }
                 else if (box.Text != valueAtFocus && !SuppressEvents)
                 {

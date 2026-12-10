@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HomeNet M7: typing while the page changes</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; margin: 24px; }
+  label { display: block; margin-top: 12px; }
+  #ticker { color: #888; }
+  .note { color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Typing while the page changes</h1>
+<p class="note">The counter below changes 5 times a second, so HomeNet redraws the page all the time. Type in the boxes:
+nothing you type should get lost, the caret should stay where it is, and Sign in should work on the first click.</p>
+<p id="ticker">Redraws: 0</p>
+
+<form id="login">
+  <label>User name <input id="user" name="user" autocomplete="off"></label>
+  <label>Password <input id="pass" name="pass" type="password"></label>
+  <label>Notes <textarea id="notes" rows="3" cols="40"></textarea></label>
+  <p><button type="submit">Sign in</button> <button type="button" id="fill">Let the page fill in the name</button></p>
+</form>
+<p id="result">Not signed in yet.</p>
+<p id="changes" class="note">change events: none yet</p>
+
+<script>
+  var n = 0;
+  setInterval(function () { document.getElementById('ticker').textContent = 'Redraws: ' + (++n); }, 200);
+
+  var clicks = 0;
+  document.getElementById('login').addEventListener('submit', function (e) {
+    e.preventDefault();
+    clicks++;
+    document.getElementById('result').textContent = 'Submitted ' + clicks + ' time(s): user "' + document.getElementById('user').value +
+      '", password of ' + document.getElementById('pass').value.length + ' characters, ' + document.getElementById('notes').value.length + ' characters of notes.';
+  });
+
+  // A script setting a value must still replace what's in the box
+  document.getElementById('fill').addEventListener('click', function () {
+    document.getElementById('user').value = 'filled-in-by-the-page';
+  });
+
+  var changes = [];
+  ['user', 'pass', 'notes'].forEach(function (id) {
+    document.getElementById(id).addEventListener('change', function () {
+      changes.push(id);
+      document.getElementById('changes').textContent = 'change events: ' + changes.join(', ');
+    });
+  });
+</script>
+</body>
+</html>
