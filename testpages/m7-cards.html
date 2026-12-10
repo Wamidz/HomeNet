@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HomeNet M7: picture cards</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; margin: 24px; background: #101010; color: #ddd; }
+  .note { color: #999; font-size: 13px; }
+  .itemsContainer { display: flex; flex-wrap: wrap; }
+  .card { border: 0; background: none; color: inherit; margin: 0; padding: 0; display: block; cursor: pointer; font: inherit; }
+  .squareCard { width: 20%; }
+  .portraitCard { width: 16.66%; }
+  .cardBox { margin: 0.6em; }
+  .cardScalable { position: relative; }
+  .cardPadder-square { padding-bottom: 100%; }
+  .cardPadder-portrait { padding-bottom: 150%; }
+  .cardContent { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; border-radius: 0.2em; }
+  .cardImageContainer { display: flex; align-items: center; justify-content: center; background-size: cover;
+                         background-repeat: no-repeat; background-position: center center; background-color: #333; }
+  .cardScalable .cardImageContainer { width: 100%; height: 100%; }
+  .cardIndicator { position: absolute; top: 0.4em; right: 0.4em; background: #00a4dc; color: #fff;
+                    border-radius: 1em; padding: 0 0.5em; font-size: 12px; }
+  .cardFooter { text-align: center; padding: 0.3em 0; }
+  .lazy-hidden { opacity: 0; }
+  .wide { aspect-ratio: 16 / 9; width: 40%; background: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAZ0lEQVR42mPQiDpBEmJQCztAEmJQCdpJEmJQ8ttEEmJQ8FpFEmKQc1tMEmKQcZpDEmKQsptCEmKQsOolCTGImbWRhBhEjOpIQgxCeuUkIQYBrQKSEAOfWgZJiIFHKZEkxMAlF0USAgCRY+WxR33WMQAAAABJRU5ErkJggg==') center / cover no-repeat; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Picture cards</h1>
+<p class="note">Each card below should be a picture with its name under it, not a grey button with only the name.
+The pictures keep their shape (square, then tall posters) when the window gets wider or narrower.
+Clicking a card writes its name on the line below.</p>
+<p id="clicked">Clicked: nothing yet</p>
+
+<h2>Who's watching? (like Jellyfin's login)</h2>
+<div class="itemsContainer" id="users">
+  <button type="button" class="card squareCard" data-name="Anna">
+    <div class="cardBox"><div class="cardScalable">
+      <div class="cardPadder cardPadder-square"></div>
+      <div class="cardContent cardImageContainer" style="background-image:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAZklEQVR42mOw2ZJCEmKwWJNAEmIwXRpDEmIwmhdBEmLQmxZCEmLQ7g8gCTFodPiQhBhUGjxIQgyKlS4kIQa5IgeSEINUlg1JiEE82YIkxCASY0ISYhAIMSAJMfD66pCEGLjcNEhCANVW5WFxreZpAAAAAElFTkSuQmCC');"></div>
+    </div><div class="cardFooter">Anna</div></div>
+  </button>
+  <button type="button" class="card squareCard" data-name="Bjørn">
+    <div class="cardBox"><div class="cardScalable">
+      <div class="cardPadder cardPadder-square"></div>
+      <div class="cardContent cardImageContainer" style="background-image:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAaElEQVR42mP4ME2DJMTwsl+NJMTwqEOFJMRwp0mJJMRwtVqBJMRwrkSOJMRwIk+GJMRwMF2KJMSwK0GCJMSwJUqMJMSwNliEJMSwzEeIJMSwwE2AJMQw056PJMQwyYKHJMTQY8RFEgIAjZA6cHtnvg8AAAAASUVORK5CYII=');"></div>
+    </div><div class="cardFooter">Bjørn</div></div>
+  </button>
+  <button type="button" class="card squareCard" data-name="Guest">
+    <div class="cardBox"><div class="cardScalable">
+      <div class="cardPadder cardPadder-square"></div>
+      <div class="cardContent cardImageContainer"><span style="font-size: 32px">G</span></div>
+    </div><div class="cardFooter">Guest (no picture: a letter in the middle)</div></div>
+  </button>
+</div>
+
+<h2>Posters that load when shown (like Jellyfin's home page)</h2>
+<div class="itemsContainer" id="posters"></div>
+
+<h2>aspect-ratio: 16 / 9</h2>
+<div class="wide"></div>
+
+<script>
+  var pictures = ['data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAZ0lEQVR42mPQiDpBEmJQCztAEmJQCdpJEmJQ8ttEEmJQ8FpFEmKQc1tMEmKQcZpDEmKQsptCEmKQsOolCTGImbWRhBhEjOpIQgxCeuUkIQYBrQKSEAOfWgZJiIFHKZEkxMAlF0USAgCRY+WxR33WMQAAAABJRU5ErkJggg==', 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAZklEQVR42mOw2ZJCEmKwWJNAEmIwXRpDEmIwmhdBEmLQmxZCEmLQ7g8gCTFodPiQhBhUGjxIQgyKlS4kIQa5IgeSEINUlg1JiEE82YIkxCASY0ISYhAIMSAJMfD66pCEGLjcNEhCANVW5WFxreZpAAAAAElFTkSuQmCC', 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAaElEQVR42mP4ME2DJMTwsl+NJMTwqEOFJMRwp0mJJMRwtVqBJMRwrkSOJMRwIk+GJMRwMF2KJMSwK0GCJMSwJUqMJMSwNliEJMSwzEeIJMSwwE2AJMQw056PJMQwyYKHJMTQY8RFEgIAjZA6cHtnvg8AAAAASUVORK5CYII=', 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAZ0lEQVR42mNYEHCCJMQww+cASYhhosdOkhBDl8smkhBDk8MqkhBDtc1ikhBDicUckhBDjskUkhBDqkEvSYghTqeNJMQQplFHEmLwVyknCTF4KBSQhBgcZDJIQgyWEokkIQYjkSiSEABM6itwCUPT9QAAAABJRU5ErkJggg=='];
+  var names = ['The Long Road', 'Northern Lights', 'Harbour', 'Night Train', 'Fjord', 'Snowfall'];
+  var html = '';
+  names.forEach(function (name, i) {
+    html += '<div class="card portraitCard" data-name="' + name + '"><div class="cardBox"><div class="cardScalable">' +
+            '<div class="cardPadder cardPadder-portrait"></div>' +
+            '<a href="#' + i + '" class="cardContent cardImageContainer lazy" data-src="' + pictures[i % 4] + '"></a>' +
+            (i % 2 ? '<div class="cardIndicator">' + (i + 1) + '</div>' : '') +
+            '</div><div class="cardFooter">' + name + '</div></div></div>';
+  });
+  document.getElementById('posters').innerHTML = html;
+
+  // Jellyfin's lazy loader: preload with new Image(), and only set the background once it has loaded
+  var observer = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      if (!entry.isIntersecting) return;
+      var el = entry.target;
+      observer.unobserve(el);
+      var url = el.getAttribute('data-src');
+      var img = new Image();
+      el.classList.add('lazy-hidden');
+      img.addEventListener('load', function () {
+        el.style.backgroundImage = "url('" + url + "')";
+        el.removeAttribute('data-src');
+        el.classList.remove('lazy-hidden');
+      });
+      img.src = url;
+    });
+  });
+  document.querySelectorAll('.lazy').forEach(function (el) { observer.observe(el); });
+
+  document.addEventListener('click', function (e) {
+    var card = e.target.closest('.card');
+    if (!card) return;
+    e.preventDefault();
+    document.getElementById('clicked').textContent = 'Clicked: ' + card.getAttribute('data-name') + ' (' + e.target.tagName.toLowerCase() + ')';
+  });
+</script>
+</body>
+</html>
