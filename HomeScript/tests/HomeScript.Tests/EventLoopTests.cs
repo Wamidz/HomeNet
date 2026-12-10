@@ -100,5 +100,16 @@ namespace HomeScript.Tests
             Assert.True(thread.Join(TimeSpan.FromSeconds(5)), "loop did not stop after cancellation");
             Assert.Equal(new[] { 0, 1, 2, 3, 4 }, results);
         }
+
+        [Fact]
+        public void BusyMilliseconds_counts_time_spent_running_tasks()
+        {
+            var loop = new EventLoop();
+            loop.Post(() => System.Threading.Thread.Sleep(30));
+            loop.Post(() => { });
+            loop.RunUntilIdle();
+            Assert.Equal(2, loop.TasksRun);
+            Assert.InRange(loop.BusyMilliseconds, 25, 5000);
+        }
     }
 }

@@ -44,6 +44,9 @@ namespace HomeScript.Runtime.Hosting
 
         public int TasksRun { get; private set; }
 
+        // Total time spent running tasks and timers (not waiting), so a host can see how busy its page is
+        public double BusyMilliseconds { get; private set; }
+
         // Runs on the loop thread after every task (and its promise jobs), for host bookkeeping such as
         // HomeNet's batched re-render. Errors go to OnError.
         public Action? AfterTask { get; set; }
@@ -207,6 +210,7 @@ namespace HomeScript.Runtime.Hosting
             if (cancellationToken.IsCancellationRequested) return true;
 
             TasksRun++;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 work();
@@ -215,6 +219,7 @@ namespace HomeScript.Runtime.Hosting
             {
                 OnError?.Invoke(ex);
             }
+            BusyMilliseconds += System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (AfterTask != null && !cancellationToken.IsCancellationRequested)
             {
                 try
