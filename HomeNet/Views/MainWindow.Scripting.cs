@@ -259,6 +259,12 @@ namespace HomeNet.Views
 
             if (update.Document != null)
             {
+                // Redrawing replaces every control. Mid-click that would swap the button under the mouse between
+                // press and release, and WPF then raises no Click (sign-in needed two clicks: the first one's
+                // blur changed the page). So a redraw waits until the button is up and its Click has run.
+                await WaitForMouseReleaseAsync();
+                if (!ReferenceEquals(tab.Scripts, host) || rendered.Token.IsCancellationRequested) return;
+
                 rendered.Page.Document = update.Document;
                 if (update.StylesChanged)
                 {
@@ -282,6 +288,21 @@ namespace HomeNet.Views
                     if (ReferenceEquals(tab.Scripts, host)) FocusRenderedControl(rendered.Page, update.Focus, null);
                 }));
             }
+        }
+
+        private static readonly TimeSpan MaxRedrawDelayForMouse = TimeSpan.FromSeconds(10);
+
+        // Completes once the left mouse button is up (at most 10 s later) and the input it caused was handled
+        private async Task WaitForMouseReleaseAsync()
+        {
+            if (Mouse.LeftButton != MouseButtonState.Pressed) return;
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (Mouse.LeftButton == MouseButtonState.Pressed && waited.Elapsed < MaxRedrawDelayForMouse)
+            {
+                await Task.Delay(30);
+            }
+            // The release's Click runs while WPF processes that input; let it finish before swapping controls
+            await Dispatcher.Yield(DispatcherPriority.Background);
         }
 
         private void UpdateScriptTitle(BrowserTabState tab, string title)
