@@ -55,7 +55,53 @@ namespace HomeNet.Scripting.Dom
             if (owner.SheetText != null) return owner.SheetText;
             string href = owner.GetAttribute("href").Trim();
             if (href.Length == 0) return string.Empty;
-            return ExternalStylesheet?.Invoke(ResolveUrl(href)) ?? string.Empty;
+            string url = ResolveUrl(href);
+            if (_loadedSheets.TryGetValue(url, out string loaded)) return loaded;
+            return ExternalStylesheet?.Invoke(url) ?? string.Empty;
+        }
+
+        // ================================================================== stylesheets scripts add
+
+        // CSS of <link rel=stylesheet> elements scripts inserted, by absolute URL
+        private readonly Dictionary<string, string> _loadedSheets = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        // The href each inserted link is loading or has loaded, so one link loads each address once
+        private readonly Dictionary<DomNode, string> _linkLoads = new Dictionary<DomNode, string>();
+
+        // A <link rel=stylesheet href> was connected or its href changed: load it and fire load / error, like
+        // browsers. Apps wait for that event (webpack's CSS chunks do), so it must always come.
+        private void PrepareStylesheetLink(DomNode link)
+        {
+            if (!IsConnected(link) || !IsSheetOwner(link)) return;
+            string href = link.GetAttribute("href").Trim();
+            if (href.Length == 0) return;
+            string url = ResolveUrl(href);
+            if (_linkLoads.TryGetValue(link, out string previous) && previous == url) return;
+            _linkLoads[link] = url;
+
+            if (_loadedSheets.ContainsKey(url) || ExternalStylesheet?.Invoke(url) != null)
+            {
+                // Already here (the page's own sheets, or another link): still a task later, never synchronously
+                _host.LoadStylesheet(link, null, css => FinishStylesheetLink(link, url, true));
+                return;
+            }
+            _host.LoadStylesheet(link, url, css =>
+            {
+                if (css != null) _loadedSheets[url] = css;
+                FinishStylesheetLink(link, url, css != null);
+            });
+        }
+
+        private void FinishStylesheetLink(DomNode link, string url, bool ok)
+        {
+            // The page pointed the link somewhere else meanwhile: that load fires its own event
+            if (!_linkLoads.TryGetValue(link, out string current) || current != url) return;
+            if (ok)
+            {
+                Changed(link);
+                _stylesDirty = true;
+            }
+            FireEvent(link, ok ? "load" : "error");
         }
 
         // The sheet's top-level rules as text

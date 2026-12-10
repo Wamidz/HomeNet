@@ -99,6 +99,7 @@ namespace HomeNet.Scripting
 
         // One task (a script file, a timer callback, an event) may not run longer than this
         private static readonly TimeSpan TaskTimeLimit = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan SlowScriptWarning = TimeSpan.FromSeconds(15);
         private static readonly TimeSpan ScriptDownloadBudget = TimeSpan.FromSeconds(30);
 
         // Snapshots for the UI are at least this far apart, so a burst of DOM changes renders once
@@ -476,6 +477,10 @@ namespace HomeNet.Scripting
             CancellationToken token = _cts.Token;
             _ = Task.Run(async () =>
             {
+                // A script that takes long to arrive is the usual reason an app sits on a blank page; say which one
+                using var slow = new Timer(_ => _console.Add(ConsoleEntryKind.Warn,
+                    $"Still loading the script after {SlowScriptWarning.TotalSeconds:0} seconds.", uri.AbsoluteUri),
+                    null, SlowScriptWarning, Timeout.InfiniteTimeSpan);
                 string? code = await DownloadScriptAsync(uri, token).ConfigureAwait(false);
                 if (code == null)
                 {
@@ -483,7 +488,18 @@ namespace HomeNet.Scripting
                     return;
                 }
                 string name = uri.IsFile ? Path.GetFileName(uri.LocalPath) : uri.AbsoluteUri;
-                ParseResult parsed = Parser.Parse(new SourceText(code, name));
+                ParseResult parsed;
+                try
+                {
+                    parsed = Parser.Parse(new SourceText(code, name));
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Never leave the page waiting for a load or error event that will not come
+                    _console.Add(ConsoleEntryKind.Error, $"HomeNet couldn't parse the script: {ex.GetType().Name}: {ex.Message}", uri.AbsoluteUri);
+                    Post(() => completed(false));
+                    return;
+                }
                 Post(() =>
                 {
                     _dom!.CurrentScript = element;
@@ -491,7 +507,7 @@ namespace HomeNet.Scripting
                     {
                         _engine!.Execute(parsed);
                     }
-                    catch (Exception ex) when (ex is JavaScriptException || ex is ScriptSyntaxException)
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
                     {
                         ReportError(ex);
                     }
@@ -502,6 +518,30 @@ namespace HomeNet.Scripting
                         completed(true);
                     }
                 });
+            }, token);
+        }
+
+        // IPageDomHost: the CSS of a <link rel=stylesheet> a script inserted (href null: already loaded, just
+        // report success as a later task)
+        public void LoadStylesheet(DomNode element, string? href, Action<string?> completed)
+        {
+            if (href == null)
+            {
+                Post(() => completed(string.Empty));
+                return;
+            }
+            if (!Uri.TryCreate(href, UriKind.Absolute, out Uri? uri) || !MayLoad(uri))
+            {
+                _console.Add(ConsoleEntryKind.Error, $"Refused to load the stylesheet '{href}'.");
+                Post(() => completed(null));
+                return;
+            }
+
+            CancellationToken token = _cts.Token;
+            _ = Task.Run(async () =>
+            {
+                string? css = await DownloadScriptAsync(uri, token, "stylesheet").ConfigureAwait(false);
+                Post(() => completed(css));
             }, token);
         }
 
@@ -630,7 +670,7 @@ namespace HomeNet.Scripting
             return done.Task;
         }
 
-        private async Task<string?> DownloadScriptAsync(Uri uri, CancellationToken token)
+        private async Task<string?> DownloadScriptAsync(Uri uri, CancellationToken token, string what = "script")
         {
             try
             {
@@ -650,12 +690,12 @@ namespace HomeNet.Scripting
                 using HttpResponseMessage response = await SharedHttp.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
-                    _console.Add(ConsoleEntryKind.Error, $"Failed to load the script: the server answered {(int)response.StatusCode} {response.ReasonPhrase}.", uri.AbsoluteUri);
+                    _console.Add(ConsoleEntryKind.Error, $"Failed to load the {what}: the server answered {(int)response.StatusCode} {response.ReasonPhrase}.", uri.AbsoluteUri);
                     return null;
                 }
-                if (response.Content.Headers.ContentLength > MaxScriptBytes) throw new IOException($"the script is larger than {MaxScriptBytes / (1024 * 1024)} MB");
+                if (response.Content.Headers.ContentLength > MaxScriptBytes) throw new IOException($"the {what} is larger than {MaxScriptBytes / (1024 * 1024)} MB");
                 byte[] body = await response.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false);
-                if (body.Length > MaxScriptBytes) throw new IOException($"the script is larger than {MaxScriptBytes / (1024 * 1024)} MB");
+                if (body.Length > MaxScriptBytes) throw new IOException($"the {what} is larger than {MaxScriptBytes / (1024 * 1024)} MB");
                 return DecodeScript(body, response.Content.Headers.ContentType?.CharSet);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -665,7 +705,7 @@ namespace HomeNet.Scripting
             catch (Exception ex)
             {
                 string reason = ex is OperationCanceledException ? "it took too long" : ex.Message;
-                _console.Add(ConsoleEntryKind.Error, $"Failed to load the script: {reason}", uri.AbsoluteUri);
+                _console.Add(ConsoleEntryKind.Error, $"Failed to load the {what}: {reason}", uri.AbsoluteUri);
                 return null;
             }
         }

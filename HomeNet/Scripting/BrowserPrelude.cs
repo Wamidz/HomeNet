@@ -303,6 +303,50 @@ namespace HomeNet.Scripting
         getEntries: function () { return []; }, getEntriesByName: function () { return []; }, getEntriesByType: function () { return []; }
     };
 
+    // MessageChannel: two entangled ports; a message posted on one arrives on the other as a task (React's
+    // scheduler and many libraries use this to yield). Messages queue until the port is started, like browsers.
+    function MessagePort() {
+        EventTarget.call(this);
+        hidden(this, '_other', null);
+        hidden(this, '_queue', []);
+        hidden(this, '_started', false);
+        hidden(this, '_closed', false);
+        hidden(this, '_onmessage', null);
+    }
+    MessagePort.prototype = Object.create(EventTarget.prototype);
+    hidden(MessagePort.prototype, 'constructor', MessagePort);
+    function deliverPort(port) {
+        while (port._started && !port._closed && port._queue.length) {
+            port.dispatchEvent(new MessageEvent('message', { data: port._queue.shift(), origin: '', source: null }));
+        }
+    }
+    MessagePort.prototype.postMessage = function (data) {
+        var target = this._other;
+        if (this._closed || !target || target._closed) return;
+        global.setTimeout(function () { target._queue.push(data); deliverPort(target); }, 0);
+    };
+    MessagePort.prototype.start = function () {
+        if (this._started) return;
+        this._started = true;
+        var self = this;
+        global.setTimeout(function () { deliverPort(self); }, 0);
+    };
+    MessagePort.prototype.close = function () { this._closed = true; };
+    // Setting onmessage starts the port (addEventListener alone does not), as the HTML spec says
+    getter(MessagePort.prototype, 'onmessage', function () { return this._onmessage; }, function (v) {
+        // dispatchEvent calls on<type> handlers itself
+        this._onmessage = typeof v === 'function' ? v : null;
+        if (this._onmessage) this.start();
+    });
+    getter(MessagePort.prototype, 'onmessageerror', function () { return null; }, function () { });
+    function MessageChannel() {
+        if (!(this instanceof MessageChannel)) throw new TypeError("Failed to construct 'MessageChannel': Please use the 'new' operator.");
+        var a = new MessagePort(), b = new MessagePort();
+        a._other = b; b._other = a;
+        Object.defineProperty(this, 'port1', { value: a, enumerable: true });
+        Object.defineProperty(this, 'port2', { value: b, enumerable: true });
+    }
+
     var values = {
         window: global, self: global, top: global, parent: global, frames: global,
         opener: null, frameElement: null, closed: false, name: '', length: 0, status: '',
@@ -314,7 +358,7 @@ namespace HomeNet.Scripting
         scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
         Event: Event, CustomEvent: CustomEvent, ErrorEvent: ErrorEvent, HashChangeEvent: HashChangeEvent,
         PopStateEvent: PopStateEvent, PromiseRejectionEvent: PromiseRejectionEvent, MessageEvent: MessageEvent,
-        EventTarget: EventTarget, Location: Location,
+        EventTarget: EventTarget, Location: Location, MessageChannel: MessageChannel, MessagePort: MessagePort,
         alert: function (message) { native.alert(message === undefined ? '' : String(message)); },
         confirm: function (message) { return native.confirm(message === undefined ? '' : String(message)); },
         prompt: function (message, value) { return native.prompt(message === undefined ? '' : String(message), value === undefined ? '' : String(value)); },

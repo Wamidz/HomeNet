@@ -17,6 +17,10 @@ namespace HomeNet.Scripting.Dom
         // or completed(false) if it couldn't be loaded, so the element's load / error event can fire.
         void LoadScript(DomNode element, string src, Action<bool> completed);
 
+        // Downloads the CSS of a <link rel=stylesheet> a page inserted, then calls completed(css) on the script
+        // thread, or completed(null) if it couldn't be loaded, so the element's load / error event can fire.
+        void LoadStylesheet(DomNode element, string href, Action<string> completed);
+
         // An error thrown by page code that nobody caught (a listener, a callback, an inserted script)
         void ReportError(Exception error);
 
@@ -366,6 +370,7 @@ namespace HomeNet.Scripting.Dom
 
             List<DomNode> scripts = null;
             List<DomNode> customs = null;
+            List<DomNode> links = null;
             foreach (DomNode root in nodes)
             {
                 foreach (DomNode node in Inclusive(root))
@@ -373,7 +378,8 @@ namespace HomeNet.Scripting.Dom
                     if (!node.IsElement) continue;
                     if (node.Namespace == null)
                     {
-                        if (node.TagName == "style" || node.TagName == "link") _stylesDirty = true;
+                        if (node.TagName == "style") _stylesDirty = true;
+                        else if (node.TagName == "link") { _stylesDirty = true; (links ??= new List<DomNode>()).Add(node); }
                         else if (node.TagName == "script" && !node.ScriptStarted) (scripts ??= new List<DomNode>()).Add(node);
                     }
                     if (_definitions.Count > 0 && (node.ScriptData is NodeState { Upgraded: true } || DefinitionFor(node) != null))
@@ -393,6 +399,11 @@ namespace HomeNet.Scripting.Dom
                         CustomCallback(element, "connectedCallback", "attachedCallback");
                     }
                 }
+            }
+
+            if (links != null)
+            {
+                foreach (DomNode link in links) PrepareStylesheetLink(link);
             }
 
             if (scripts != null)
@@ -449,6 +460,7 @@ namespace HomeNet.Scripting.Dom
             if ((element.TagName == "link" || element.TagName == "style") && element.Namespace == null && IsConnected(element))
             {
                 if (name is "href" or "rel" or "media" or "type" or "disabled") _stylesDirty = true;
+                if (element.TagName == "link" && name is "href" or "rel") PrepareStylesheetLink(element);
             }
             if (_observing) QueueMutation("attributes", element, null, null, null, null, name, old);
 

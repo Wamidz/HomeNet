@@ -294,5 +294,53 @@ namespace HomeNet.Tests
             Assert.Equal("error,close 1006 3,visible true i,size 1", page.Eval("log.join()"));
             Assert.Contains(page.Console, line => line.Contains("WebSockets aren't supported"));
         }
-    }
+    
+        [Fact]
+        public void MessageChannel_delivers_messages_between_ports_as_tasks()
+        {
+            var page = new DomTestPage();
+            page.Run(@"
+                var out = [];
+                var ch = new MessageChannel();
+                ch.port1.onmessage = function (e) { out.push('1:' + e.data); };
+                ch.port2.addEventListener('message', function (e) { out.push('2:' + e.data); });
+                ch.port2.postMessage('a');
+                ch.port1.postMessage('b');      // port2 isn't started yet, so this waits
+                out.push('sync');
+                setTimeout(function () { out.push('start'); ch.port2.start(); }, 5);");
+            Assert.Equal("sync,1:a,start,2:b", page.Eval("out.join()"));
+            Assert.Equal("true|true", page.Eval("(ch.port1 instanceof MessagePort) + '|' + (typeof MessageChannel === 'function')"));
+        }
+
+        [Fact]
+        public void Webpack_style_chunk_loading_resolves_through_script_onload()
+        {
+            // How Jellyfin (webpack 5) loads code split chunks: a <script data-webpack> whose onload settles a promise
+            var page = new DomTestPage();
+            page.ScriptFiles["https://example.test/chunk-1.js"] = "(self.webpackChunk = self.webpackChunk || []).push([[1], { m: 1 }]);";
+            page.Run(@"
+                var log = [];
+                self.webpackChunk = [];
+                self.webpackChunk.push = function (c) { log.push('chunk ' + c[0][0]); };
+                function load(url) {
+                    return new Promise(function (resolve, reject) {
+                        var found = null, scripts = document.getElementsByTagName('script');
+                        for (var i = 0; i < scripts.length; i++) if (scripts[i].getAttribute('src') == url) found = scripts[i];
+                        if (found) { reject(new Error('stale script reused')); return; }
+                        var s = document.createElement('script');
+                        s.charset = 'utf-8'; s.timeout = 120;
+                        s.setAttribute('data-webpack', 'app:chunk-1');
+                        s.src = url;
+                        var done = function (e) { s.onerror = s.onload = null; s.parentNode && s.parentNode.removeChild(s); e.type === 'load' ? resolve() : reject(new Error(e.type)); };
+                        s.onload = done; s.onerror = done;
+                        document.head.appendChild(s);
+                    });
+                }
+                load('https://example.test/chunk-1.js').then(function () {
+                    log.push('loaded ' + document.querySelectorAll('script[data-webpack]').length);
+                    return load('https://example.test/missing.js');
+                }).catch(function (e) { log.push('failed ' + e.message); });");
+            Assert.Equal("chunk 1,loaded 0,failed error", page.Eval("log.join()"));
+        }
+}
 }

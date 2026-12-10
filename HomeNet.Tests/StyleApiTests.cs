@@ -101,5 +101,40 @@ namespace HomeNet.Tests
             Assert.True(double.Parse(page.Eval("document.getElementById('p').offsetHeight")) > 0);
             page.AssertNoErrors();
         }
-    }
+    
+        [Fact]
+        public void Inserted_stylesheet_links_load_apply_and_fire_load_or_error()
+        {
+            // webpack's mini-css-extract runtime: Jellyfin's plugins wait for this load event before the app renders
+            var page = new DomTestPage();
+            page.StyleFiles["https://example.test/app/plugin.css"] = ".plugin { color: rgb(1, 2, 3); }";
+            page.Run(@"
+                var log = [];
+                var el = document.createElement('div'); el.className = 'plugin'; document.body.appendChild(el);
+                function css(href) {
+                    return new Promise(function (resolve, reject) {
+                        var link = document.createElement('link');
+                        link.rel = 'stylesheet'; link.type = 'text/css';
+                        link.onerror = link.onload = function (e) {
+                            link.onerror = link.onload = null;
+                            if (e.type === 'load') resolve(); else { link.parentNode.removeChild(link); reject(new Error('CSS chunk failed')); }
+                        };
+                        link.href = href;
+                        document.head.appendChild(link);
+                    });
+                }
+                css('plugin.css').then(function () {
+                    log.push('loaded ' + getComputedStyle(el).color + ' ' + document.styleSheets.length);
+                    return css('missing.css');
+                }).catch(function (e) { log.push(e.message); });
+                log.push('sync');");
+            Assert.Equal("sync,loaded rgb(1, 2, 3) 1,CSS chunk failed", page.Eval("log.join()"));
+            Assert.Equal(new[] { "https://example.test/app/plugin.css", "https://example.test/app/missing.css" }, page.StylesheetLoads);
+
+            // A second link to a sheet that's already here still fires load, without downloading again
+            page.Run("var again = document.createElement('link'); again.rel = 'stylesheet'; again.onload = function () { log.push('again'); }; again.href = 'plugin.css'; document.head.appendChild(again);");
+            Assert.Equal("again", page.Eval("log[log.length - 1]"));
+            Assert.Equal(2, page.StylesheetLoads.Count);
+        }
+}
 }
