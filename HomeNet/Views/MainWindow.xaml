@@ -119,9 +119,26 @@
                                                 <Button DockPanel.Dock="Right" Margin="4,0,0,0"
                                                         Style="{StaticResource Chrome.TabCloseButton}"
                                                         Click="TabCloseButton_Click" ToolTip="Close tab (Ctrl+W)"/>
-                                                <TextBlock x:Name="SiteIcon" DockPanel.Dock="Left" Text="&#xE774;"
-                                                           FontFamily="{StaticResource Chrome.IconFont}" FontSize="12"
-                                                           Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                                <!-- Site icon (BrowserTabState.Favicon); the globe shows while it loads or when the site has none -->
+                                                <Grid DockPanel.Dock="Left" Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                    <Image x:Name="SiteFavicon" Width="16" Height="16" Stretch="Uniform"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"
+                                                           Source="{Binding Tag.Favicon, RelativeSource={RelativeSource TemplatedParent}}"/>
+                                                    <TextBlock x:Name="SiteIcon" Text="&#xE774;"
+                                                               FontFamily="{StaticResource Chrome.IconFont}" FontSize="12"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding Source, ElementName=SiteFavicon}" Value="{x:Null}">
+                                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </Grid>
                                                 <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
                                             </DockPanel>
                                         </Grid>
@@ -202,7 +219,15 @@
                                 Style="{StaticResource Chrome.IconButton}"
                                 ToolTip="Show 2D map"
                                 Click="ToggleSiteMap_Click"/>
-                        <TextBlock Text="Explorer &amp; Session" FontWeight="SemiBold" Foreground="{DynamicResource Chrome.TextBrush}" FontSize="12" VerticalAlignment="Center"/>
+                        <!-- JavaScript console for the active tab (F12 or Ctrl+Shift+J) -->
+                        <Button x:Name="consoleToggleButton"
+                                DockPanel.Dock="Right"
+                                Content="&#xE756;"
+                                Width="26" Height="26" FontSize="13"
+                                Style="{StaticResource Chrome.IconButton}"
+                                ToolTip="JavaScript console (F12)"
+                                Click="ToggleConsole_Click"/>
+                        <TextBlock x:Name="sidebarTitle" Text="Explorer &amp; Session" FontWeight="SemiBold" Foreground="{DynamicResource Chrome.TextBrush}" FontSize="12" VerticalAlignment="Center"/>
                     </DockPanel>
                 </Border>
                 <Grid>
@@ -269,6 +294,9 @@
 
                     <!-- 2D radial map of the same tree (toggled with the map button above) -->
                     <local:SiteMapView x:Name="siteMapView" Visibility="Collapsed"/>
+
+                    <!-- JavaScript console of the active tab (toggled with the console button above) -->
+                    <local:ConsolePanel x:Name="consolePanel" Visibility="Collapsed"/>
                 </Grid>
             </DockPanel>
 

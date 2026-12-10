@@ -118,5 +118,15 @@ namespace HomeScript.Tests
             ");
             Assert.Equal(new[] { "3 2 1 empty: true" }, Log);
         }
+
+        [Fact]
+        public void Time_spent_in_excluded_host_work_does_not_count_against_the_timeout()
+        {
+            var engine = new JsEngine(new ExecutionLimits { Timeout = TimeSpan.FromMilliseconds(200) });
+            engine.SetGlobal("hostWait", engine.CreateFunction("hostWait", (t, a) =>
+                engine.ExcludeFromTimeLimit(() => { Thread.Sleep(400); return JsValue.Undefined; })));
+            Assert.Equal("done", engine.ToDisplayString(engine.Evaluate("hostWait(); 'done'")));
+            Assert.Throws<ExecutionLimitException>(() => engine.Evaluate("var t = Date.now(); while (Date.now() - t < 400) {}"));
+        }
     }
 }

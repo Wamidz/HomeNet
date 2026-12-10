@@ -57,6 +57,10 @@ namespace HomeScript.Runtime
             return _interpreter.CallFromHost(fn, thisValue, arguments);
         }
 
+        // For native functions that block on the host (a modal dialog, say): the time spent in action doesn't
+        // count against ExecutionLimits.Timeout of the script that called them.
+        public T ExcludeFromTimeLimit<T>(Func<T> action) => _interpreter.ExcludeFromTimeLimit(action);
+
         public JsValue GetGlobal(string name) => Global.Get(name);
 
         public void SetGlobal(string name, JsValue value) => Global.Set(name, value);

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Favicon test</title>
+<!-- An SVG icon first: HomeNet must skip it and use the PNG below -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E">
+<link rel="icon" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAdklEQVR42u3XsQ0AIQxDUbZgRyZnC6iowcRWgkgk2vuvu6SUl6a3Ok6eS1SCscZNCFb8CnH60TVUBBqnIm7jFIQ1bkYw4ggCBqADAdhxGJGABCQgAe6AHUIBgP4FfwAUe6B0K5Iup67xEGt5iMMkxGkW4jhVzwS2HFaZq4YxvgAAAABJRU5ErkJggg==">
+</head>
+<body>
+<h1>Favicon test</h1>
+<p>This tab should show an orange circle with a white house instead of the globe.
+The page lists an SVG icon first; HomeNet skips SVG and uses the 32&times;32 PNG.</p>
+
+<h2>Sites to try</h2>
+<p>Each should show its own icon once the page has loaded. Open them in new tabs (middle-click) to check
+background tabs too.</p>
+<ul>
+<li><a href="https://www.wikipedia.org/">wikipedia.org</a> (link rel="icon", .ico)</li>
+<li><a href="https://en.wikipedia.org/wiki/Favicon">en.wikipedia.org/wiki/Favicon</a> (different origin, same icon style)</li>
+<li><a href="https://html.duckduckgo.com/lite/">DuckDuckGo Lite</a></li>
+<li><a href="https://svend233.github.io/">svend233.github.io</a></li>
+<li><a href="https://example.com/">example.com</a> (no icon: the globe stays)</li>
+<li><a href="https://this-host-does-not-exist.invalid/">a host that doesn't exist</a> (error page: globe)</li>
+</ul>
+
+<h2>Things to check</h2>
+<ul>
+<li>Click two links on the same site: the second page shows the icon straight away (cached per site).</li>
+<li>Switch away from a tab and back (it hibernates): the icon is still there.</li>
+<li>Press the Home button or open a new tab: the globe shows.</li>
+</ul>
+</body>
+</html>

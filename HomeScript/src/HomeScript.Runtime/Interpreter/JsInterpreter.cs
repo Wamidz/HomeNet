@@ -204,6 +204,21 @@ namespace HomeScript.Runtime.Interpreter
             if ((++_steps & 1023) == 0) CheckLimits();
         }
 
+        // Runs host work (a modal alert, a synchronous network wait) without charging its time to the script's
+        // Timeout: the deadline moves forward by however long the action took.
+        public T ExcludeFromTimeLimit<T>(Func<T> action)
+        {
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                if (_deadlineTicks != long.MaxValue) _deadlineTicks += Stopwatch.GetTimestamp() - start;
+            }
+        }
+
         private void CheckLimits()
         {
             if (Limits.MaxSteps > 0 && _steps > Limits.MaxSteps)

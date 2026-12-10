@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HomeNet M4: script host test</title>
+<script>
+  // 1: parser-blocking inline script, runs first
+  console.log('1. inline script in <head>, readyState =', document.readyState);
+  window.order = ['inline-head'];
+</script>
+<script src="m4-script-host.js"></script>
+<script defer src="m4-script-host-defer.js"></script>
+<script async src="m4-script-host-async.js"></script>
+<script type="module">console.error('module scripts must be skipped');</script>
+<script nomodule>window.order.push('nomodule');</script>
+<script type="application/json">{"not": "javascript"}</script>
+</head>
+<body>
+<h1>HomeNet milestone 4: script host</h1>
+<p>Open the console with <b>F12</b> (or Ctrl+Shift+J). Every numbered line should appear in order, with
+<b>no red errors except the two marked "expected"</b>.</p>
+<ol>
+  <li>Inline, external, defer and async scripts run in the right order.</li>
+  <li>DOMContentLoaded and load fire on document and window.</li>
+  <li>setTimeout, setInterval, requestAnimationFrame and promises interleave correctly.</li>
+  <li>Errors show the file and line. Typing <code>while (true) {}</code> into the console stops after 10 seconds, and the window stays responsive meanwhile.</li>
+  <li>Switching to another tab slows this page's timers to once a second.</li>
+</ol>
+<p>Try typing <code>location.hash = 'hello'</code>, <code>[1,2,3].map(x => x * 2)</code> or
+<code>alert('hi')</code> into the console input.</p>
+<script>
+  window.order.push('inline-body');
+  document.addEventListener('DOMContentLoaded', function () {
+    console.log('5. DOMContentLoaded, order so far:', window.order.join(' > '));
+  });
+  window.addEventListener('load', function () {
+    console.log('6. load, readyState =', document.readyState, '| final order:', window.order.join(' > '));
+    var ticks = 0;
+    var started = performance.now();
+    var id = setInterval(function () {
+      ticks++;
+      if (ticks === 3) {
+        clearInterval(id);
+        console.log('8. interval ticked 3 times in', Math.round(performance.now() - started), 'ms');
+      }
+    }, 100);
+    requestAnimationFrame(function (t) { console.log('7. animation frame at', Math.round(t), 'ms'); });
+    Promise.resolve().then(function () { console.log('6b. microtask after the load handler'); });
+    setTimeout(function () {
+      console.warn('9. a warning, then an expected error with a stack trace:');
+      function inner() { null.boom; }
+      function outer() { inner(); }
+      outer();
+    }, 600);
+    setTimeout(function () {
+      Promise.reject(new Error('expected unhandled rejection'));
+    }, 700);
+    setTimeout(function () {
+      console.group('10. console extras');
+      console.count('clicks'); console.count('clicks');
+      console.assert(1 + 1 === 2, 'not shown');
+      console.time('loop'); for (var i = 0; i < 100000; i++) {} console.timeEnd('loop');
+      console.groupEnd();
+      console.info('11. navigator:', navigator.userAgent, '| viewport', innerWidth + 'x' + innerHeight);
+      window.addEventListener('hashchange', function (e) { console.log('hashchange ->', location.hash); });
+      location.hash = '#m4';
+    }, 800);
+    var hidden = 0;
+    setInterval(function () {
+      if (document.hidden) { hidden++; if (hidden <= 3) console.log('background tick (once a second while hidden)'); }
+    }, 50);
+  });
+</script>
+</body>
+</html>

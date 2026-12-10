@@ -1,0 +1,121 @@
+<!--
+    The JavaScript console shown in the sidebar: the active tab's ConsoleLog plus an input line that evaluates
+    code in the page. Colours come from the chrome palette (DynamicResource) so it follows light and dark mode;
+    errors and warnings use fixed tints that read on both.
+-->
+<UserControl x:Class="HomeNet.Views.ConsolePanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:scripting="clr-namespace:HomeNet.Scripting">
+    <UserControl.Resources>
+        <FontFamily x:Key="Console.Font">Cascadia Mono, Consolas, Courier New</FontFamily>
+        <SolidColorBrush x:Key="Console.ErrorText" Color="#E5484D"/>
+        <SolidColorBrush x:Key="Console.ErrorBack" Color="#1FE5484D"/>
+        <SolidColorBrush x:Key="Console.WarnText" Color="#C99300"/>
+        <SolidColorBrush x:Key="Console.WarnBack" Color="#1FFFB000"/>
+        <SolidColorBrush x:Key="Console.InfoText" Color="#3B82F6"/>
+
+        <DataTemplate x:Key="EntryTemplate" DataType="{x:Type scripting:ConsoleEntry}">
+            <Border x:Name="Row" Padding="6,3,6,3" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Chrome.DividerBrush}" Background="Transparent">
+                <DockPanel>
+                    <TextBlock x:Name="Glyph" DockPanel.Dock="Left" Width="14" Text="{Binding Glyph}" FontFamily="Segoe UI Symbol"
+                               FontSize="11" Foreground="{DynamicResource Chrome.TextMutedBrush}" VerticalAlignment="Top" Margin="0,1,4,0"/>
+                    <TextBlock x:Name="Source" DockPanel.Dock="Bottom" Text="{Binding Source}" FontSize="10" TextTrimming="CharacterEllipsis"
+                               Foreground="{DynamicResource Chrome.TextMutedBrush}" Margin="0,1,0,0" ToolTip="{Binding Source}"/>
+                    <TextBlock x:Name="Message" Text="{Binding Text}" TextWrapping="Wrap" FontFamily="{StaticResource Console.Font}" FontSize="11.5"
+                               Foreground="{DynamicResource Chrome.SidebarTextBrush}"/>
+                </DockPanel>
+            </Border>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding Source}" Value="">
+                    <Setter TargetName="Source" Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Error">
+                    <Setter TargetName="Row" Property="Background" Value="{StaticResource Console.ErrorBack}"/>
+                    <Setter TargetName="Message" Property="Foreground" Value="{StaticResource Console.ErrorText}"/>
+                    <Setter TargetName="Glyph" Property="Foreground" Value="{StaticResource Console.ErrorText}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Warn">
+                    <Setter TargetName="Row" Property="Background" Value="{StaticResource Console.WarnBack}"/>
+                    <Setter TargetName="Message" Property="Foreground" Value="{StaticResource Console.WarnText}"/>
+                    <Setter TargetName="Glyph" Property="Foreground" Value="{StaticResource Console.WarnText}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Info">
+                    <Setter TargetName="Glyph" Property="Foreground" Value="{StaticResource Console.InfoText}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Debug">
+                    <Setter TargetName="Message" Property="Foreground" Value="{DynamicResource Chrome.TextMutedBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Input">
+                    <Setter TargetName="Glyph" Property="Foreground" Value="{DynamicResource Chrome.AccentBrush}"/>
+                    <Setter TargetName="Message" Property="FontWeight" Value="SemiBold"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="Result">
+                    <Setter TargetName="Message" Property="Foreground" Value="{DynamicResource Chrome.TextMutedBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="System">
+                    <Setter TargetName="Message" Property="FontFamily" Value="Segoe UI"/>
+                    <Setter TargetName="Message" Property="FontStyle" Value="Italic"/>
+                    <Setter TargetName="Message" Property="Foreground" Value="{DynamicResource Chrome.TextMutedBrush}"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
+    </UserControl.Resources>
+
+    <DockPanel>
+        <!-- Toolbar: clear, error/warning counts, JavaScript on/off -->
+        <Border DockPanel.Dock="Top" Padding="6,3,6,3" BorderBrush="{DynamicResource Chrome.DividerBrush}" BorderThickness="0,0,0,1">
+            <DockPanel LastChildFill="False">
+                <Button x:Name="clearButton" DockPanel.Dock="Left" Content="&#xE894;" Width="26" Height="26" FontSize="12"
+                        Style="{DynamicResource Chrome.IconButton}" ToolTip="Clear console (Ctrl+L in the input)" Click="ClearButton_Click"/>
+                <TextBlock x:Name="countsText" DockPanel.Dock="Left" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11"
+                           Foreground="{DynamicResource Chrome.TextMutedBrush}"/>
+                <CheckBox x:Name="scriptsEnabledBox" DockPanel.Dock="Right" VerticalAlignment="Center" FontSize="11"
+                          Foreground="{DynamicResource Chrome.SidebarTextBrush}" Content="JavaScript"
+                          ToolTip="Run page scripts. Takes effect on the next page load."
+                          Checked="ScriptsEnabledBox_Changed" Unchecked="ScriptsEnabledBox_Changed"/>
+            </DockPanel>
+        </Border>
+
+        <!-- Input line: Enter runs, Shift+Enter adds a line, Up/Down walk through earlier input -->
+        <Border DockPanel.Dock="Bottom" BorderBrush="{DynamicResource Chrome.DividerBrush}" BorderThickness="0,1,0,0" Padding="4,2,4,2">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Left" Text="&#x203A;" FontSize="14" FontWeight="Bold" Margin="2,0,4,0" VerticalAlignment="Top"
+                           Foreground="{DynamicResource Chrome.AccentBrush}"/>
+                <TextBox x:Name="inputBox" BorderThickness="0" Background="Transparent" AcceptsReturn="False" AcceptsTab="False"
+                         TextWrapping="Wrap" MaxHeight="120" VerticalScrollBarVisibility="Auto"
+                         FontFamily="{StaticResource Console.Font}" FontSize="11.5"
+                         Foreground="{DynamicResource Chrome.SidebarTextBrush}" CaretBrush="{DynamicResource Chrome.SidebarTextBrush}"
+                         PreviewKeyDown="InputBox_PreviewKeyDown"/>
+            </DockPanel>
+        </Border>
+
+        <ListBox x:Name="entryList" BorderThickness="0" Background="Transparent" SelectionMode="Extended"
+                 ItemTemplate="{StaticResource EntryTemplate}" HorizontalContentAlignment="Stretch"
+                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                 VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
+                 VirtualizingPanel.ScrollUnit="Pixel" KeyDown="EntryList_KeyDown">
+            <ListBox.ItemContainerStyle>
+                <Style TargetType="ListBoxItem">
+                    <Setter Property="Padding" Value="0"/>
+                    <Setter Property="Margin" Value="0"/>
+                    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="ListBoxItem">
+                                <Border x:Name="Bd" Background="Transparent">
+                                    <ContentPresenter/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsSelected" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="{DynamicResource Chrome.SidebarRowSelectedBrush}"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </ListBox.ItemContainerStyle>
+        </ListBox>
+    </DockPanel>
+</UserControl>

@@ -2,6 +2,8 @@
 using System.ComponentModel;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Media;
+using HomeNet.Scripting;
 
 namespace HomeNet.Views
 {
@@ -40,6 +42,21 @@ namespace HomeNet.Views
             }
         }
 
+        // The site's icon in the tab strip (FaviconLoader). Null shows the globe: while the page loads, on the Home
+        // page, on error pages and for sites without a usable icon. A frozen bitmap shared by all tabs on the site,
+        // so it survives hibernation (viewer.Document = null) and costs nothing extra per tab.
+        private ImageSource _favicon;
+        public ImageSource Favicon
+        {
+            get => _favicon;
+            set
+            {
+                if (ReferenceEquals(_favicon, value)) return;
+                _favicon = value;
+                OnPropertyChanged(nameof(Favicon));
+            }
+        }
+
         // Renamed to 'Document' to match MainWindow.xaml.cs calls
         public FlowDocument Document { get; set; } = new FlowDocument();
 
@@ -59,6 +76,10 @@ namespace HomeNet.Views
         // and Reload / "Try again" repeats the failed load through RetryLoad.
         public bool ShowingError { get; set; }
         public Func<Task> RetryLoad { get; set; }
+
+        // The page's JavaScript (null when the page has none running) and the tab's console
+        public PageScriptHost Scripts { get; set; }
+        public ConsoleLog ConsoleLog { get; } = new ConsoleLog();
 
         // PropertyChanged implementation
         public event PropertyChangedEventHandler PropertyChanged;

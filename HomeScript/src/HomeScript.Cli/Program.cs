@@ -1,6 +1,7 @@
 using HomeScript.Diagnostics;
 using HomeScript.Lexing;
 using HomeScript.Runtime;
+using HomeScript.Runtime.Hosting;
 using HomeScript.Syntax;
 using HomeScript.Text;
 
@@ -122,12 +123,23 @@ namespace HomeScript.Cli
         {
             List<SourceText>? sources = CollectSources(args);
             if (sources == null) return 2;
+            int exitCode = 0;
             bool time = args.Contains("--time");
             JsEngine engine = CreateEngine(args);
-            var loop = new HostEventLoop(engine, virtualTime: args.Contains("--virtual-time"));
-            loop.Install();
+            var loop = new EventLoop { VirtualTime = args.Contains("--virtual-time") };
+            loop.InstallTimerGlobals(engine);
+            bool stoppedByLimit = false;
+            loop.OnError = ex =>
+            {
+                switch (ex)
+                {
+                    case JavaScriptException js: WriteError(JsEngine.FormatUncaught(js)); exitCode = 1; break;
+                    case ScriptSyntaxException syntax: WriteError(syntax.Message); exitCode = 1; break;
+                    case ExecutionLimitException limit: WriteError("Stopped: " + limit.Message); stoppedByLimit = true; break;
+                    default: throw ex;
+                }
+            };
 
-            int exitCode = 0;
             var total = System.Diagnostics.Stopwatch.StartNew();
             foreach (SourceText source in sources)
             {
@@ -148,18 +160,13 @@ namespace HomeScript.Cli
             }
 
             var loopWatch = System.Diagnostics.Stopwatch.StartNew();
-            try
-            {
-                loop.Run(ex => { WriteError(JsEngine.FormatUncaught(ex)); exitCode = 1; });
-            }
-            catch (ExecutionLimitException ex)
-            {
-                WriteError("Stopped: " + ex.Message);
-                return 3;
-            }
+            using var stop = new CancellationTokenSource();
+            loop.OnError += ex => { if (stoppedByLimit) stop.Cancel(); };
+            int fired = loop.RunUntilIdle(stop.Token);
+            if (stoppedByLimit) return 3;
             if (time)
             {
-                WriteTiming($"timers: {loop.FiredCount} fired, {loopWatch.Elapsed.TotalMilliseconds:0} ms");
+                WriteTiming($"timers: {fired} fired, {loopWatch.Elapsed.TotalMilliseconds:0} ms");
                 WriteTiming($"total: {total.Elapsed.TotalMilliseconds:0} ms");
             }
             return exitCode;

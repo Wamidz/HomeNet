@@ -1,3 +1,9 @@
 <Solution>
   <Project Path="HomeNet/HomeNet.csproj" />
+  <Folder Name="/HomeScript/">
+    <Project Path="HomeScript/src/HomeScript.Core/HomeScript.Core.csproj" />
+    <Project Path="HomeScript/src/HomeScript.Runtime/HomeScript.Runtime.csproj" />
+    <Project Path="HomeScript/src/HomeScript.Cli/HomeScript.Cli.csproj" />
+    <Project Path="HomeScript/tests/HomeScript.Tests/HomeScript.Tests.csproj" />
+  </Folder>
 </Solution>

@@ -61,6 +61,7 @@ namespace HomeNet.Views
         {
             InitializeComponent();
             InitializeSidebarTree();
+            InitializeScripting();
             siteMapView.NodeClicked += ActivateSidebarNode;
             Loaded += MainWindow_Loaded;
 
@@ -283,6 +284,7 @@ namespace HomeNet.Views
 
         private void ToggleSiteMap_Click(object sender, RoutedEventArgs e)
         {
+            if (_consoleMode) SetConsoleMode(false);
             FinishSidebarSlide();
             _siteMapMode = !_siteMapMode;
 
@@ -399,6 +401,7 @@ namespace HomeNet.Views
                 {
                     tabState.Cts?.Cancel(); // Cancel any background HTTP requests
                     tabState.Cts?.Dispose();
+                    StopPageScripts(tabState);
                     _loadingTabs.Remove(tabState);
 
                     if (tabState.RootNode != null)
@@ -690,6 +693,7 @@ namespace HomeNet.Views
             if (open)
             {
                 double width = _siteMapMode ? Math.Max(_sidebarWidthBeforeMap, SiteMapSidebarWidth) : _sidebarWidthBeforeMap;
+                if (_consoleMode) width = Math.Max(width, ConsoleSidebarWidth);
                 AnimateSidebarColumn(width);
                 sidebarSplitter.Visibility = Visibility.Visible;
 
@@ -701,7 +705,7 @@ namespace HomeNet.Views
             else
             {
                 // Remember a width the user dragged to (map mode uses its own wider size)
-                if (!_siteMapMode && SidebarColumn.Width.Value > 0)
+                if (!_siteMapMode && !_consoleMode && SidebarColumn.Width.Value > 0)
                 {
                     _sidebarWidthBeforeMap = SidebarColumn.Width.Value;
                 }
@@ -737,8 +741,10 @@ namespace HomeNet.Views
         private void LoadHomeMenuIntoTab(BrowserTabState tabState)
         {
             _renderedPages.Remove(tabState);
+            StopPageScripts(tabState);
             tabState.Document.Blocks.Clear();
             tabState.Title = "Home";
+            tabState.Favicon = null;
 
             // Centred search box and quick link cards (MainWindow.HomePage.cs)
             BuildHomePage(tabState);
@@ -796,6 +802,11 @@ namespace HomeNet.Views
                         e.Handled = true;
                         break;
 
+                    case Key.J when isShift:
+                        SetConsoleMode(true);
+                        e.Handled = true;
+                        break;
+
                     // Page zoom: Ctrl + '+'/'=' or numpad +, Ctrl + '-' or numpad -, Ctrl + 0 resets
                     case Key.OemPlus:
                     case Key.Add:
@@ -830,6 +841,11 @@ namespace HomeNet.Views
                         e.Handled = true;
                         break;
                 }
+            }
+            else if (e.Key == Key.F12)
+            {
+                SetConsoleMode(!_consoleMode);
+                e.Handled = true;
             }
             else if (e.Key == Key.F5)
             {
@@ -869,6 +885,7 @@ namespace HomeNet.Views
             InvalidateScrollViewerCache();
 
             UpdateLoadingUi();
+            UpdateScriptTabs();
 
             // A tab laid out while it was in the background, or before a resize, catches up with the viewer size
             ScheduleRelayout();
@@ -1196,6 +1213,7 @@ namespace HomeNet.Views
                 };
 
                 string pageTitle = GetPageTitle(htmlBody, finalUrl);
+                string referrer = tab.ShowingError ? string.Empty : tab.CurrentUrl ?? string.Empty;
 
                 // Parse HTML and wait for stylesheets without blocking the window
                 HomeNetParser parser = new HomeNetParser();
@@ -1226,6 +1244,19 @@ namespace HomeNet.Views
                     throw new PageRenderException(ex);
                 }
                 _renderedPages.AddOrUpdate(tab, new RenderedPage { Parser = parser, Page = parsedPage, OnNavigate = onNavigate, Token = cancellationToken });
+
+                // The tab's site icon (MainWindow.Favicons.cs); the globe shows until it has loaded
+                StartFaviconLoad(tab, parsedPage, finalUrl, cancellationToken);
+
+                // The page is on screen; its scripts start on their own thread (images and scripts load in parallel)
+                if (response.Kind == ResponseKind.Html)
+                {
+                    StartPageScripts(tab, parsedPage, finalUrl, pageTitle, referrer);
+                }
+                else
+                {
+                    StopPageScripts(tab);
+                }
 
                 LogPageTimings(finalUrl, htmlBody.Length, fetchTime, parsedPage, timer.Elapsed, tab);
 
@@ -1299,6 +1330,8 @@ namespace HomeNet.Views
         private void ShowErrorPage(BrowserTabState tab, string url, Exception error, Func<Task> retry)
         {
             _renderedPages.Remove(tab);
+            StopPageScripts(tab);
+            tab.Favicon = null;
 
             string host = Uri.TryCreate(url, UriKind.Absolute, out Uri uri) ? uri.Host : url;
             (string heading, string explanation) = DescribeError(error, host);
