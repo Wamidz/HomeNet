@@ -456,7 +456,9 @@ namespace HomeNet.Scripting.Dom
 
         private void AttributeChanged(DomNode element, string name, string old, string value)
         {
-            Changed(element);
+            // Writing the value an attribute already has changes nothing on screen (apps do this a lot, often
+            // from animation loops); observers still hear about it, like in browsers
+            if (!string.Equals(old, value, StringComparison.Ordinal)) Changed(element);
             if ((element.TagName == "link" || element.TagName == "style") && element.Namespace == null && IsConnected(element))
             {
                 if (name is "href" or "rel" or "media" or "type" or "disabled") _stylesDirty = true;
@@ -479,7 +481,7 @@ namespace HomeNet.Scripting.Dom
         {
             string old = node.Text;
             node.Text = value ?? string.Empty;
-            Changed(node);
+            if (!string.Equals(old, node.Text, StringComparison.Ordinal)) Changed(node);
             if (node.Parent != null && node.Parent.TagName == "style" && IsConnected(node)) _stylesDirty = true;
             if (_observing) QueueMutation("characterData", node, null, null, null, null, null, old);
         }

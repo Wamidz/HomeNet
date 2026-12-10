@@ -114,7 +114,7 @@ namespace HomeNet.Views
             tab.Scripts = host;
             page.Events.Sink = host;
             host.Start();
-            host.SetBackground(!ReferenceEquals(tab, ActiveTab));
+            host.SetBackground(WindowState == WindowState.Minimized || !ReferenceEquals(tab, ActiveTab));
             return host;
         }
 
@@ -238,7 +238,11 @@ namespace HomeNet.Views
             }
             finally
             {
-                if (update.Document != null) host.ReportTiming("Drew the page", clock.Elapsed);
+                if (update.Document != null)
+                {
+                    host.ReportTiming("Drew the page", clock.Elapsed);
+                    host.AddDrawTime(clock.Elapsed);
+                }
                 host.RenderCompleted();
             }
         }
@@ -383,7 +387,8 @@ namespace HomeNet.Views
             {
                 if (item is TabItem tabItem && tabItem.Tag is BrowserTabState state)
                 {
-                    state.Scripts?.SetBackground(!ReferenceEquals(tabItem, browserTabControl.SelectedItem));
+                    // A minimized window shows no tab: all of them slow down and stop drawing until it's restored
+                    state.Scripts?.SetBackground(WindowState == WindowState.Minimized || !ReferenceEquals(tabItem, browserTabControl.SelectedItem));
                 }
             }
             consolePanel.Attach(ActiveTab?.ConsoleLog);

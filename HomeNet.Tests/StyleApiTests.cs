@@ -101,7 +101,7 @@ namespace HomeNet.Tests
             Assert.True(double.Parse(page.Eval("document.getElementById('p').offsetHeight")) > 0);
             page.AssertNoErrors();
         }
-    
+
         [Fact]
         public void Inserted_stylesheet_links_load_apply_and_fire_load_or_error()
         {
@@ -149,5 +149,18 @@ namespace HomeNet.Tests
                 var c = document.querySelector('.card');
                 (o.width > i.width && i.width > 0) + '|' + (c.offsetWidth > 8) + '|' + (c.querySelector('i').offsetWidth > 0)"));
         }
-}
+
+        [Fact]
+        public void Writing_the_same_value_again_doesnt_redraw_the_page()
+        {
+            // Apps rewrite unchanged attributes and text from animation loops; redrawing for that kept the CPU busy
+            var page = new DomTestPage("<!DOCTYPE html><html><body><div id='d' class='a'>hi</div></body></html>");
+            page.Run("var d = document.getElementById('d');");
+            page.Dom.TakeUpdate();
+            page.Run("d.className = 'a'; d.setAttribute('class', 'a'); d.firstChild.data = 'hi';");
+            Assert.False(page.Dom.HasPendingUpdate);
+            page.Run("d.className = 'b';");
+            Assert.True(page.Dom.HasPendingUpdate);
+        }
+    }
 }

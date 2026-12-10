@@ -34,7 +34,11 @@ namespace HomeNet.Views
             // Cheap safety net for changes that send no message to this window
             Activated += (s, args) => QueueChromeThemeCheck();
 
-            StateChanged += (s, args) => UpdateMaximizedInset();
+            StateChanged += (s, args) =>
+            {
+                UpdateMaximizedInset();
+                UpdateScriptTabs();
+            };
             UpdateMaximizedInset();
         }
 

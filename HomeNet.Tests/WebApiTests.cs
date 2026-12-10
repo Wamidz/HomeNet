@@ -294,7 +294,7 @@ namespace HomeNet.Tests
             Assert.Equal("error,close 1006 3,visible true i,size 1", page.Eval("log.join()"));
             Assert.Contains(page.Console, line => line.Contains("WebSockets aren't supported"));
         }
-    
+
         [Fact]
         public void MessageChannel_delivers_messages_between_ports_as_tasks()
         {
@@ -355,5 +355,5 @@ namespace HomeNet.Tests
                 (w instanceof EventTarget) + '|' + got"));
             Assert.Contains(page.Console, line => line.Contains("Web Workers aren't supported"));
         }
-}
+    }
 }

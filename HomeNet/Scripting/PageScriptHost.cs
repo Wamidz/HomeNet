@@ -140,6 +140,14 @@ namespace HomeNet.Scripting
         // UI can render them (each is a copy of the whole page; a backlog made big apps slow, then crash)
         private bool _uiRendering;
 
+        // For the activity line in the console: screen updates and drawing time since the last report
+        private readonly object _activityLock = new object();
+        private int _drawCount;
+        private double _drawMs;
+        private double _lastBusyMs;
+        private int _lastTasks;
+        private const double ActivityReportMs = 10_000;
+
         public PageScriptHost(PageScriptOptions options)
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
@@ -276,6 +284,7 @@ namespace HomeNet.Scripting
                     _ => ConsoleEntryKind.Log
                 }, text);
                 _loop.InstallTimerGlobals(_engine);
+                _loop.SetTimer(ReportActivity, ActivityReportMs, repeat: true);
                 _dom = new PageDom(_engine, _options.Document, this)
                 {
                     ViewportWidth = _viewportWidth,
@@ -780,6 +789,39 @@ namespace HomeNet.Scripting
                     if (!handedOver) RenderCompleted();
                 }
             }));
+        }
+
+        // Thread-safe (UI thread): how long showing one snapshot took, for the activity line
+        public void AddDrawTime(TimeSpan elapsed)
+        {
+            lock (_activityLock)
+            {
+                _drawCount++;
+                _drawMs += elapsed.TotalMilliseconds;
+            }
+        }
+
+        // Every 10 s on the script thread: when the page kept the computer busy, say how (scripts or drawing).
+        // A page that looks idle but uses CPU shows up here.
+        private void ReportActivity()
+        {
+            double busy = _loop.BusyMilliseconds - _lastBusyMs;
+            int tasks = _loop.TasksRun - _lastTasks;
+            _lastBusyMs = _loop.BusyMilliseconds;
+            _lastTasks = _loop.TasksRun;
+            int draws;
+            double drawMs;
+            lock (_activityLock)
+            {
+                draws = _drawCount;
+                drawMs = _drawMs;
+                _drawCount = 0;
+                _drawMs = 0;
+            }
+            if (busy < 500 && drawMs < 500) return;
+            _console.Add(ConsoleEntryKind.System,
+                $"Last 10 s: scripts busy {busy:0} ms ({tasks} tasks, {_loop.PendingTimers} timers waiting), " +
+                $"{draws} screen updates taking {drawMs:0} ms" + (_background ? " (background tab)" : ""));
         }
 
         // Thread-safe. The UI calls this once it has shown (or dropped) the snapshot Render gave it; then the
