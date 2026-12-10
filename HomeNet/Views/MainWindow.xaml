@@ -70,6 +70,10 @@
             <!-- Tab Headers Strip with the (+) button right after the last tab -->
             <TabControl x:Name="browserTabControl" 
                         SelectionChanged="browserTabControl_SelectionChanged" 
+                        PreviewMouseLeftButtonDown="TabStrip_PreviewMouseLeftButtonDown"
+                        PreviewMouseMove="TabStrip_PreviewMouseMove"
+                        PreviewMouseLeftButtonUp="TabStrip_PreviewMouseLeftButtonUp"
+                        LostMouseCapture="TabStrip_LostMouseCapture"
                         BorderThickness="0" 
                         Background="Transparent">
                 <TabControl.Template>

@@ -89,13 +89,12 @@ namespace HomeNet.Views
             base.OnVisualChildrenChanged(visualAdded, visualRemoved);
             _childrenChanged = true;
 
-            if (visualRemoved is UIElement removed)
-            {
-                _lastX.Remove(removed);
-            }
+            // A removed tab keeps its last position until the next arrange: dragging a tab to reorder it takes a
+            // neighbour out and puts it back, and that neighbour should slide to its new place, not fade in again.
+            // Tabs that really closed are forgotten in ArrangeOverride.
 
             // New tab fades in
-            if (visualAdded is UIElement added && AnimationsEnabled)
+            if (visualAdded is UIElement added && !_lastX.ContainsKey(added) && AnimationsEnabled)
             {
                 added.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, FadeDuration) { EasingFunction = Ease });
             }
@@ -173,6 +172,17 @@ namespace HomeNet.Views
 
                 _lastX[child] = x;
                 x += width;
+            }
+
+            // Forget closed tabs
+            if (_lastX.Count > InternalChildren.Count)
+            {
+                var gone = new List<UIElement>();
+                foreach (UIElement key in _lastX.Keys)
+                {
+                    if (!InternalChildren.Contains(key)) gone.Add(key);
+                }
+                foreach (UIElement key in gone) _lastX.Remove(key);
             }
 
             return finalSize;
