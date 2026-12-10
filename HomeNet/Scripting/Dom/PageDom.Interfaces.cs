@@ -856,9 +856,9 @@ namespace HomeNet.Scripting.Dom
             Method("Element", "msMatchesSelector", 1, (n, a) => MatchesSelector(n, Arg(a, 0)));
             Method("Element", "closest", 1, (n, a) => Wrap(Closest(n, Arg(a, 0))));
 
-            // Layout geometry arrives with milestone 6; until then every box is empty and at the origin
-            Method("Element", "getBoundingClientRect", 0, (n, a) => CreateRect(0, 0, 0, 0));
-            Method("Element", "getClientRects", 0, (n, a) => _engine.CreateArray());
+            // Layout geometry: estimates from the cascade (PageDom.Styles), zero for elements that aren't rendered
+            Method("Element", "getBoundingClientRect", 0, (n, a) => BoxRect(n));
+            Method("Element", "getClientRects", 0, (n, a) => IsRendered(n) ? _engine.CreateArray(new JsValue[] { BoxRect(n) }) : _engine.CreateArray());
             foreach (string name in new[] { "scrollIntoView", "scrollTo", "scrollBy", "scroll", "setPointerCapture", "releasePointerCapture" })
             {
                 Method("Element", name, 0, (n, a) => JsValue.Undefined);
@@ -868,10 +868,42 @@ namespace HomeNet.Scripting.Dom
             {
                 Accessor("Element", name, n => 0, (n, v) => { });
             }
-            foreach (string name in new[] { "scrollWidth", "scrollHeight", "clientWidth", "clientHeight", "clientTop", "clientLeft" })
+            Getter("Element", "clientWidth", n => n.TagName == "html" && IsConnected(n) ? Math.Round(ViewportWidth) : InnerSize(n, horizontal: true));
+            Getter("Element", "clientHeight", n => n.TagName == "html" && IsConnected(n) ? Math.Round(ViewportHeight) : InnerSize(n, horizontal: false));
+            Getter("Element", "scrollWidth", n => n.TagName == "html" && IsConnected(n) ? Math.Round(ViewportWidth) : InnerSize(n, horizontal: true));
+            Getter("Element", "scrollHeight", n => n.TagName == "html" && IsConnected(n) ? Math.Max(Math.Round(ViewportHeight), BorderBoxHeight(n)) : InnerSize(n, horizontal: false));
+            Getter("Element", "clientTop", n => IsRendered(n) ? Math.Round(Length(n, "border-top-width", 0)) : 0);
+            Getter("Element", "clientLeft", n => IsRendered(n) ? Math.Round(Length(n, "border-left-width", 0)) : 0);
+        }
+
+        private JsObject BoxRect(DomNode element)
+        {
+            if (!element.IsElement || !IsRendered(element)) return CreateRect(0, 0, 0, 0);
+            var (x, y) = BoxPosition(element);
+            return CreateRect(x, y, BorderBoxWidth(element), BorderBoxHeight(element));
+        }
+
+        // clientWidth / clientHeight: the padding box (inline elements have none)
+        private double InnerSize(DomNode element, bool horizontal)
+        {
+            if (!element.IsElement || !IsRendered(element)) return 0;
+            string display = ComputedStyle(element)["display"];
+            if (display == "inline") return 0;
+            return horizontal
+                ? Math.Max(0, BorderBoxWidth(element) - Length(element, "border-left-width", 0) - Length(element, "border-right-width", 0))
+                : Math.Max(0, BorderBoxHeight(element) - Length(element, "border-top-width", 0) - Length(element, "border-bottom-width", 0));
+        }
+
+        // offsetParent: the nearest positioned ancestor (or body); null for elements that aren't rendered or are fixed
+        private DomNode OffsetParent(DomNode element)
+        {
+            if (!IsRendered(element) || element.Is("body", "html") || ComputedStyle(element)["position"] == "fixed") return null;
+            for (DomNode node = element.Parent; node != null && node.IsElement; node = node.Parent)
             {
-                Getter("Element", name, n => 0);
+                if (node.TagName == "body" || ComputedStyle(node)["position"] != "static") return node;
+                if (node.TagName is "td" or "th" or "table") return node;
             }
+            return Body(Document);
         }
 
         private static string LocalName(string qualifiedName)
@@ -925,12 +957,20 @@ namespace HomeNet.Scripting.Dom
                 Remove(n);
             });
 
-            // Layout (milestone 6); offsetParent is the body for elements on the page, so "is it visible?" checks pass
-            foreach (string name in new[] { "offsetWidth", "offsetHeight", "offsetTop", "offsetLeft" })
+            // Layout estimates (PageDom.Styles): zero and no offsetParent for elements that aren't rendered
+            Getter("HTMLElement", "offsetWidth", n => BorderBoxWidth(n));
+            Getter("HTMLElement", "offsetHeight", n => BorderBoxHeight(n));
+            Getter("HTMLElement", "offsetTop", n =>
             {
-                Getter("HTMLElement", name, n => 0);
-            }
-            Getter("HTMLElement", "offsetParent", n => IsConnected(n) && !n.Is("body", "html") ? Wrap(Body(Document)) : JsValue.Null);
+                DomNode parent = OffsetParent(n);
+                return parent == null ? 0 : BoxPosition(n).Y - BoxPosition(parent).Y;
+            });
+            Getter("HTMLElement", "offsetLeft", n =>
+            {
+                DomNode parent = OffsetParent(n);
+                return parent == null ? 0 : BoxPosition(n).X - BoxPosition(parent).X;
+            });
+            Getter("HTMLElement", "offsetParent", n => Wrap(OffsetParent(n)));
 
             foreach (string iface in new[] { "HTMLElement" })
             {
@@ -1594,6 +1634,7 @@ namespace HomeNet.Scripting.Dom
             });
             Fn("resolveUrl", 1, (t, a) => ResolveUrl(Arg(a, 0)));
             Fn("log", 2, (t, a) => { _host.Log(Arg(a, 0), Arg(a, 1)); return JsValue.Undefined; });
+            AddStyleNatives(api);
             return api;
         }
     }

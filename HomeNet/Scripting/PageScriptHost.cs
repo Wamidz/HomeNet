@@ -14,6 +14,7 @@ using System.Windows.Threading;
 using HomeNet.Networking;
 using HomeNet.Parsing;
 using HomeNet.Scripting.Dom;
+using HomeNet.Scripting.Web;
 using HomeScript.Runtime;
 using HomeScript.Runtime.Hosting;
 using HomeScript.Syntax;
@@ -53,6 +54,25 @@ namespace HomeNet.Scripting
 
         // Called on the UI thread with a new snapshot of the live DOM to render (batched, at most every 100 ms).
         public Action<DomRenderUpdate> Render { get; init; } = update => { };
+
+        // The tab's sessionStorage (null: a fresh one just for this page)
+        public SessionStorageSet? SessionStorage { get; init; }
+
+        // Called on the UI thread for history.pushState / replaceState / location.hash: url, replace, state id
+        public Action<string, bool, int> HistoryChanged { get; init; } = (url, replace, stateId) => { };
+
+        // Called on the UI thread for history.back() / forward() / go(n)
+        public Action<int> HistoryGo { get; init; } = delta => { };
+
+        // history.length when the page starts (the UI keeps PageScriptHost.HistoryLength up to date afterwards)
+        public int HistoryLength { get; init; } = 1;
+
+        // Where XMLHttpRequest and fetch() go (null: the real network)
+        public IScriptNetwork? Network { get; init; }
+
+        // The page's external stylesheets the UI already downloaded (absolute URL -> CSS), for getComputedStyle
+        // and document.styleSheets
+        public IReadOnlyDictionary<string, string>? Stylesheets { get; init; }
     }
 
     // Runs one page's JavaScript. Each page gets its own script thread, which owns the page's JsEngine and runs
@@ -70,7 +90,7 @@ namespace HomeNet.Scripting
     // The live DOM (PageDom) belongs to the script thread. After each task that changed it, the host sends the UI
     // a snapshot to render (at most every 100 ms, and not at all while the tab is in the background). What the
     // user does in the rendered page comes back through IDomEventSink and becomes DOM events on the script thread.
-    public sealed class PageScriptHost : IDisposable, IPageDomHost, IDomEventSink
+    public sealed class PageScriptHost : IDisposable, IPageDomHost, IDomEventSink, IWebHost
     {
         // The interpreter recurses on the C# stack, so scripts get a thread with a large one (as the CLI does)
         private const int ScriptThreadStackSize = 256 * 1024 * 1024;
@@ -101,7 +121,13 @@ namespace HomeNet.Scripting
         private readonly EventLoop _loop = new EventLoop();
         private JsEngine? _engine;
         private PageDom? _dom;
+        private WebApi? _web;
         private Thread? _thread;
+        private double _viewportWidth;
+        private double _viewportHeight;
+        private int _historyLength;
+        private readonly StorageArea? _localStorage;
+        private readonly StorageArea? _sessionStorage;
         private int _disposed;
 
         // Script thread only: batched rendering
@@ -115,7 +141,47 @@ namespace HomeNet.Scripting
             _console = options.Console;
             _loop.OnError = ReportError;
             _loop.AfterTask = AfterTask;
+            _viewportWidth = options.ViewportWidth > 0 ? options.ViewportWidth : 1280;
+            _viewportHeight = options.ViewportHeight > 0 ? options.ViewportHeight : 800;
+            _historyLength = options.HistoryLength;
+
+            // Storage belongs to the page's origin; pages that aren't web pages or files get none
+            Uri uri = options.PageUri;
+            if (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || uri.IsFile)
+            {
+                string origin = StorageArea.OriginOf(uri);
+                _localStorage = StorageStore.Local(origin);
+                _sessionStorage = (options.SessionStorage ?? new SessionStorageSet()).For(origin);
+            }
         }
+
+        // history.length, kept up to date by the UI thread
+        public int HistoryLength
+        {
+            get => Volatile.Read(ref _historyLength);
+            set => Volatile.Write(ref _historyLength, value);
+        }
+
+        // The page viewer changed size: window.innerWidth/innerHeight, a resize event and matchMedia listeners
+        public void SetViewport(double width, double height)
+        {
+            if (width <= 0 || height <= 0) return;
+            if (Math.Abs(width - _viewportWidth) < 1 && Math.Abs(height - _viewportHeight) < 1) return;
+            _viewportWidth = width;
+            _viewportHeight = height;
+            Post(() =>
+            {
+                if (_dom != null)
+                {
+                    _dom.ViewportWidth = width;
+                    _dom.ViewportHeight = height;
+                }
+                CallGlobal("__resize", Math.Round(width), Math.Round(height));
+            });
+        }
+
+        // Back/Forward to a history entry this page made with pushState: popstate instead of a page load
+        public void PopState(string url, int stateId) => Post(() => CallGlobal("__popState", url, stateId));
 
         public Uri PageUri => _options.PageUri;
 
@@ -185,6 +251,7 @@ namespace HomeNet.Scripting
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             _cts.Cancel();          // the loop exits; a running script stops at its next step
             _loop.ClearAllTimers();
+            _web?.Dispose();        // pending requests are abandoned and storage events stop
             // The thread ends by itself; the CTS stays undisposed because the thread may still be reading its token
         }
 
@@ -204,7 +271,13 @@ namespace HomeNet.Scripting
                     _ => ConsoleEntryKind.Log
                 }, text);
                 _loop.InstallTimerGlobals(_engine);
-                _dom = new PageDom(_engine, _options.Document, this);
+                _dom = new PageDom(_engine, _options.Document, this)
+                {
+                    ViewportWidth = _viewportWidth,
+                    ViewportHeight = _viewportHeight,
+                    ExternalStylesheet = url => _options.Stylesheets != null && _options.Stylesheets.TryGetValue(url, out string? css) ? css : null!
+                };
+                _web = new WebApi(_engine, this);
                 InstallBrowserGlobals(_engine);
                 _loop.Run(_cts.Token);
             }
@@ -238,8 +311,8 @@ namespace HomeNet.Scripting
             string Str(JsValue[] a, int i) => i < a.Length && !a[i].IsUndefined ? TypeConverter.ToString(realm, a[i]) : string.Empty;
 
             Fn("now", 0, (t, a) => _loop.Now);
-            Fn("parseUrl", 2, (t, a) => ParseUrl(engine, Str(a, 0), a.Length > 1 && a[1].IsString ? a[1].AsString : null));
-            Fn("withUrlPart", 3, (t, a) => WithUrlPart(Str(a, 0), Str(a, 1), Str(a, 2)));
+            Fn("parseUrl", 2, (t, a) => ScriptUrls.Parse(engine, Str(a, 0), a.Length > 1 && a[1].IsString ? a[1].AsString : null));
+            Fn("withUrlPart", 3, (t, a) => ScriptUrls.WithPart(Str(a, 0), Str(a, 1), Str(a, 2)));
             Fn("navigate", 2, (t, a) =>
             {
                 string url = Str(a, 0);
@@ -249,7 +322,7 @@ namespace HomeNet.Scripting
             });
             Fn("openWindow", 1, (t, a) =>
             {
-                JsValue resolved = ParseUrl(engine, Str(a, 0), _options.PageUri.AbsoluteUri);
+                JsValue resolved = ScriptUrls.Parse(engine, Str(a, 0), _options.PageUri.AbsoluteUri);
                 if (resolved.IsObject)
                 {
                     string url = TypeConverter.ToString(realm, resolved.AsObject.Get("href"));
@@ -286,12 +359,14 @@ namespace HomeNet.Scripting
             Fn("atob", 1, (t, a) => Atob(realm, Str(a, 0)));
             Fn("btoa", 1, (t, a) => Btoa(realm, Str(a, 0)));
             native.Set("dom", _dom!.CreateNativeApi());
+            native.Set("web", _web!.CreateNativeApi());
 
             engine.SetGlobal("__homenet", native);
             try
             {
                 engine.Evaluate(BrowserPrelude.Source, BrowserPrelude.FileName);
                 engine.Evaluate(DomPrelude.Source, DomPrelude.FileName);
+                engine.Evaluate(WebPrelude.Source, WebPrelude.FileName);
             }
             finally
             {
@@ -674,6 +749,26 @@ namespace HomeNet.Scripting
 
         void IDomEventSink.Focus(DomNode node, bool focused) => OnLiveNode(node, (dom, live) => dom.UiFocus(live, focused));
 
+        // ============================================================== IWebHost (XHR, fetch, storage, history)
+
+        Uri IWebHost.PageUri => _options.PageUri;
+
+        IScriptNetwork IWebHost.Network => _options.Network ?? HttpScriptNetwork.Shared;
+
+        StorageArea? IWebHost.LocalStorage => _localStorage;
+
+        StorageArea? IWebHost.SessionStorage => _sessionStorage;
+
+        double IWebHost.ViewportWidth => _viewportWidth;
+
+        double IWebHost.ViewportHeight => _viewportHeight;
+
+        void IWebHost.HistoryChanged(string url, bool replace, int stateId) => OnUiThread(() => _options.HistoryChanged(url, replace, stateId));
+
+        void IWebHost.HistoryGo(int delta) => OnUiThread(() => _options.HistoryGo(delta));
+
+        void IWebHost.Log(string level, string message) => ((IPageDomHost)this).Log(level, message);
+
         // ============================================================== errors
 
         // IPageDomHost too: errors from listeners, callbacks and inserted scripts
@@ -754,57 +849,6 @@ namespace HomeNet.Scripting
                 string tag = part.Split(';')[0].Trim();
                 if (tag.Length > 0) yield return tag;
             }
-        }
-
-        private static JsValue ParseUrl(JsEngine engine, string url, string? baseUrl)
-        {
-            Uri? uri;
-            if (baseUrl != null && Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? baseUri))
-            {
-                if (url.StartsWith("//")) url = baseUri.Scheme + ":" + url;
-                if (!Uri.TryCreate(baseUri, url, out uri)) return JsValue.Null;
-            }
-            else if (!Uri.TryCreate(url, UriKind.Absolute, out uri))
-            {
-                return JsValue.Null;
-            }
-
-            JsObject result = engine.CreateObject();
-            bool defaultPort = uri.IsDefaultPort || uri.Port < 0;
-            string host = uri.IsFile ? string.Empty : (defaultPort ? uri.IdnHost : uri.IdnHost + ":" + uri.Port.ToString(CultureInfo.InvariantCulture));
-            string[] userInfo = uri.UserInfo.Split(':', 2);
-            result.Set("href", uri.AbsoluteUri);
-            result.Set("protocol", uri.Scheme + ":");
-            result.Set("host", host);
-            result.Set("hostname", uri.IsFile ? string.Empty : uri.IdnHost);
-            result.Set("port", defaultPort || uri.IsFile ? string.Empty : uri.Port.ToString(CultureInfo.InvariantCulture));
-            result.Set("pathname", uri.AbsolutePath);
-            result.Set("search", uri.Query.Length > 1 ? uri.Query : string.Empty);
-            result.Set("hash", uri.Fragment.Length > 1 ? uri.Fragment : string.Empty);
-            result.Set("origin", uri.IsFile ? "null" : uri.Scheme + "://" + host);
-            result.Set("username", userInfo[0]);
-            result.Set("password", userInfo.Length > 1 ? userInfo[1] : string.Empty);
-            return result;
-        }
-
-        private static string WithUrlPart(string href, string part, string value)
-        {
-            if (!Uri.TryCreate(href, UriKind.Absolute, out Uri? uri)) return href;
-            var builder = new UriBuilder(uri);
-            switch (part)
-            {
-                case "protocol": builder.Scheme = value.TrimEnd(':'); break;
-                case "hostname": builder.Host = value; break;
-                case "port": builder.Port = int.TryParse(value, out int port) ? port : -1; break;
-                case "host":
-                    int colon = value.LastIndexOf(':');
-                    if (colon > 0 && int.TryParse(value.Substring(colon + 1), out int hostPort)) { builder.Host = value.Substring(0, colon); builder.Port = hostPort; }
-                    else { builder.Host = value; builder.Port = -1; }
-                    break;
-                case "username": builder.UserName = value; break;
-                case "password": builder.Password = value; break;
-            }
-            return builder.Uri.AbsoluteUri;
         }
 
         // document.cookie: the cookies scripts may see (not HttpOnly) for this page, from the shared jar.

@@ -196,11 +196,12 @@ namespace HomeNet.Scripting
     function setLocation(href, replace) {
         var next = native.parseUrl(String(href), current.href);
         if (!next) throw new SyntaxError("Failed to set the 'href' property on 'Location': '" + href + "' is not a valid URL.");
-        // Only the #fragment changed: no page load, just a hashchange event
+        // Only the #fragment changed: no page load, just a hashchange event (and a history entry, see WebPrelude)
         if (next.href.split('#')[0] === current.href.split('#')[0] && next.hash !== '' ) {
             if (next.hash !== current.hash) {
                 var old = current.href;
                 current = next;
+                if (sameDocument) sameDocument(next.href, !!replace);
                 global.setTimeout(function () {
                     global.dispatchEvent(new HashChangeEvent('hashchange', { oldURL: old, newURL: next.href }));
                 }, 0);
@@ -224,6 +225,13 @@ namespace HomeNet.Scripting
     Location.prototype.toString = function () { return current.href; };
     hidden(Location.prototype, 'valueOf', function () { return this; });
     var location = new Location();
+    // For history.pushState and popstate (WebPrelude takes this and deletes it)
+    var sameDocument = null;
+    hidden(global, '__homenetLocation', {
+        href: function () { return current.href; },
+        set: function (href) { var next = native.parseUrl(String(href), current.href); if (next) current = next; },
+        onSameDocument: function (callback) { sameDocument = callback; }
+    });
 
     // ---- Document: the live DOM's document object (PageDom); the DOM prelude adds the rest of the DOM -------
     var dom = native.dom;

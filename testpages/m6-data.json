@@ -1,0 +1,8 @@
+{
+  "ServerName": "HomeNet test server",
+  "Version": "6.0.0",
+  "Users": [
+    { "Name": "anna", "Id": "a1" },
+    { "Name": "bo", "Id": "b2" }
+  ]
+}

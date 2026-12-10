@@ -36,11 +36,14 @@
 		<Compile Include="..\HomeNet\Parsing\IDomEventSink.cs" Link="Linked\IDomEventSink.cs" />
 		<Compile Include="..\HomeNet\Scripting\BrowserPrelude.cs" Link="Linked\BrowserPrelude.cs" />
 		<Compile Include="..\HomeNet\Scripting\Dom\*.cs" Link="Linked\Dom\%(Filename)%(Extension)" />
+		<Compile Include="..\HomeNet\Scripting\Web\*.cs" Link="Linked\Web\%(Filename)%(Extension)" />
+		<Compile Include="..\HomeNet\Networking\SharedHttp.cs" Link="Linked\SharedHttp.cs" />
 	</ItemGroup>
 
 	<ItemGroup>
-		<!-- The milestone 5 exit test pages, which ExitPageTests load and click through -->
+		<!-- The exit test pages (milestone 5 and later), which ExitPageTests load and click through -->
 		<None Include="..\testpages\m5-*.html" Link="testpages\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="..\testpages\m6-*.*" Link="testpages\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<ItemGroup>

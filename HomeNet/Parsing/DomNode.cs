@@ -51,6 +51,21 @@ namespace HomeNet.Parsing
         public object ScriptWrapper { get; set; }
         public object ScriptData { get; set; }
 
+        // A <style> sheet a script changed through the CSSOM (insertRule, deleteRule): its rules as text, and the
+        // element's text when that happened. If the text changes afterwards, the text wins again, as in browsers.
+        public string SheetText { get; set; }
+        public string SheetBaseText { get; set; }
+
+        // The CSS this <style> element contributes to the page
+        public string EffectiveSheetText
+        {
+            get
+            {
+                string text = GetTextContent();
+                return SheetText != null && text == SheetBaseText ? SheetText : text;
+            }
+        }
+
         // <script> elements that have already run (or must never run, like those inserted with innerHTML)
         public bool ScriptStarted { get; set; }
 
@@ -335,7 +350,12 @@ namespace HomeNet.Parsing
         public DomNode CloneDeep() => CopyTree(this, includeComments: true, link: null);
 
         // The rendered copy of a live tree: comments left out, every copy pointing back at its live node.
-        public DomNode Snapshot() => CopyTree(this, includeComments: false, link: (live, copy) => copy.ScriptNode = live);
+        public DomNode Snapshot() => CopyTree(this, includeComments: false, link: (live, copy) =>
+        {
+            copy.ScriptNode = live;
+            copy.SheetText = live.SheetText;
+            copy.SheetBaseText = live.SheetBaseText;
+        });
 
         // Gives a page that is already on screen its live script copy: returns the copy for the script thread, and
         // points each node of this (rendered) tree at its live counterpart.

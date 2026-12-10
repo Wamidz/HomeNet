@@ -101,7 +101,7 @@ namespace HomeNet.Parsing
                 if (node.TagName == "style")
                 {
                     if (!CssParser.CouldMatchScreen(node.GetAttribute("media"))) continue;
-                    sources.Add(node.GetTextContent());
+                    sources.Add(node.EffectiveSheetText); // includes rules scripts added with insertRule
                     sourceMedia.Add(node.GetAttribute("media"));
                     sourceUrls.Add(null);
                 }

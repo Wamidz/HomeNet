@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HomeNet M6: web APIs</title>
+<style>
+  .pass { color: #1e8449; }
+  .fail { color: #c0392b; font-weight: bold; }
+  .view { border: 1px solid #ccc; padding: 8px; }
+  .narrow-only { display: none; }
+  @media (max-width: 700px) { .narrow-only { display: block; } .wide-only { display: none; } }
+</style>
+</head>
+<body>
+<h1>HomeNet milestone 6: web APIs</h1>
+<p>Every line in the checklist should be green. Then try the parts below by hand: they cover what the
+Jellyfin web app does first (read its config, remember a login, switch pages without reloading).</p>
+
+<h2>Automatic checks</h2>
+<ul id="results"></ul>
+
+<h2>1. Remember me (localStorage)</h2>
+<p>Type a name and click Save, then close the tab and open this page again (or restart HomeNet). The name should
+still be there.</p>
+<form id="login">
+  <input id="name" placeholder="Your name" autocomplete="off">
+  <button type="submit">Save</button>
+  <button type="button" id="forget">Forget</button>
+</form>
+<p id="remembered">Nobody remembered yet.</p>
+
+<h2>2. Pages without reloading (history.pushState)</h2>
+<p>Click the links: the address bar changes and the box shows another page. Then use the Back and Forward
+buttons; the box should follow without the page reloading (the counter keeps counting).</p>
+<p>
+  <a href="#/home" class="route" data-view="home">Home</a> |
+  <a href="#/users" class="route" data-view="users">Users</a> |
+  <a href="#/about" class="route" data-view="about">About</a>
+  &nbsp; Page loads: <b id="loads">1</b>, view changes: <b id="changes">0</b>
+</p>
+<div class="view" id="view">Home: pick a page above.</div>
+
+<h2>3. The window size (matchMedia)</h2>
+<p>Make the window narrower and wider than about 700 pixels of page width.</p>
+<p class="wide-only">The page is <b>wide</b> (CSS @media).</p>
+<p class="narrow-only">The page is <b>narrow</b> (CSS @media).</p>
+<p id="media">matchMedia says: ...</p>
+
+<h2>4. Styles from script (CSSOM)</h2>
+<p><button type="button" id="restyle">Make the headings blue</button> uses insertRule, the way CSS-in-JS
+libraries style apps.</p>
+
+<script>
+  (function () {
+    var results = document.getElementById('results');
+    var pending = 0;
+    function check(name, ok, detail) {
+      var li = document.createElement('li');
+      li.className = ok ? 'pass' : 'fail';
+      li.textContent = (ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' (' + detail + ')' : '');
+      results.appendChild(li);
+    }
+    function later(name, promise) {
+      pending++;
+      promise.then(function (detail) { check(name, true, detail); }, function (e) { check(name, false, String(e && e.message || e)); });
+    }
+
+    // fetch and XMLHttpRequest read a file next to this page (Jellyfin reads its config.json the same way)
+    later('fetch() reads JSON', fetch('m6-data.json').then(function (r) {
+      if (!r.ok) throw new Error('status ' + r.status);
+      return r.json();
+    }).then(function (data) {
+      if (data.Users.length !== 2) throw new Error('wrong data');
+      return data.ServerName;
+    }));
+    later('XMLHttpRequest reads JSON', new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', 'm6-data.json');
+      xhr.responseType = 'json';
+      xhr.onload = function () { xhr.response && xhr.response.Version === '6.0.0' ? resolve('version ' + xhr.response.Version) : reject(new Error('bad response')); };
+      xhr.onerror = function () { reject(new Error('network error')); };
+      xhr.send();
+    }));
+    later('fetch() of a missing file fails', fetch('no-such-file.json').then(function () { throw new Error('it loaded'); }, function (e) { return e.name; }));
+
+    try {
+      var u = new URL('Users/Public?x=1', 'https://example.com/web/');
+      u.searchParams.set('api_key', 'a b');
+      check('URL and URLSearchParams', u.href === 'https://example.com/web/Users/Public?x=1&api_key=a+b', u.href);
+    } catch (e) { check('URL and URLSearchParams', false, e.message); }
+    try {
+      var bytes = new TextEncoder().encode('blåbær');
+      check('TextEncoder / TextDecoder', bytes.length === 8 && new TextDecoder().decode(bytes) === 'blåbær');
+    } catch (e) { check('TextEncoder / TextDecoder', false, e.message); }
+    try {
+      localStorage.setItem('m6-check', 'ok');
+      check('localStorage', localStorage.getItem('m6-check') === 'ok' && localStorage['m6-check'] === 'ok');
+      localStorage.removeItem('m6-check');
+      sessionStorage.setItem('m6', '1');
+      check('sessionStorage', sessionStorage.getItem('m6') === '1');
+    } catch (e) { check('storage', false, e.message); }
+    try {
+      var id = crypto.randomUUID();
+      check('crypto.randomUUID', /^[0-9a-f-]{36}$/.test(id), id);
+    } catch (e) { check('crypto.randomUUID', false, e.message); }
+    try {
+      var h1 = document.querySelector('h1');
+      var cs = getComputedStyle(h1);
+      check('getComputedStyle', cs.display === 'block' && cs.fontWeight === '700', 'display ' + cs.display + ', weight ' + cs.fontWeight);
+      check('Element sizes', h1.offsetWidth > 0 && h1.offsetHeight > 0 && document.querySelector('.narrow-only, .wide-only') !== null, h1.offsetWidth + 'x' + h1.offsetHeight);
+    } catch (e) { check('getComputedStyle', false, e.message); }
+    later('Blob and FileReader', new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { reader.result === 'data:text/plain;base64,aGk=' ? resolve() : reject(new Error(reader.result)); };
+      reader.readAsDataURL(new Blob(['hi'], { type: 'text/plain' }));
+    }));
+
+    // 1. Remember me
+    var remembered = document.getElementById('remembered');
+    function showName() {
+      var name = localStorage.getItem('m6-name');
+      remembered.textContent = name ? 'Welcome back, ' + name + '!' : 'Nobody remembered yet.';
+    }
+    document.getElementById('login').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var value = document.getElementById('name').value.trim();
+      if (value) localStorage.setItem('m6-name', value);
+      showName();
+    });
+    document.getElementById('forget').addEventListener('click', function () {
+      localStorage.removeItem('m6-name');
+      showName();
+    });
+    window.addEventListener('storage', function (e) {
+      if (e.key === 'm6-name') showName();
+    });
+    showName();
+
+    // 2. Routing with pushState / popstate
+    var views = {
+      home: 'Home: pick a page above.',
+      users: 'Users: anna, bo (from the same JSON the checks read).',
+      about: 'About: this view came from history.pushState; Back and Forward fire popstate.'
+    };
+    var changes = 0;
+    function show(view) {
+      document.getElementById('view').textContent = views[view] || views.home;
+      document.getElementById('changes').textContent = String(++changes);
+    }
+    Array.prototype.forEach.call(document.querySelectorAll('.route'), function (link) {
+      link.addEventListener('click', function (e) {
+        e.preventDefault();
+        var view = link.getAttribute('data-view');
+        history.pushState({ view: view }, '', '#/' + view);
+        show(view);
+      });
+    });
+    window.addEventListener('popstate', function (e) {
+      show(e.state && e.state.view ? e.state.view : (location.hash.replace('#/', '') || 'home'));
+    });
+    var loads = Number(sessionStorage.getItem('m6-loads') || '0') + 1;
+    sessionStorage.setItem('m6-loads', String(loads));
+    document.getElementById('loads').textContent = String(loads);
+    if (location.hash) show(location.hash.replace('#/', ''));
+
+    // 3. matchMedia
+    var narrow = matchMedia('(max-width: 700px)');
+    function showMedia() {
+      document.getElementById('media').textContent = 'matchMedia says: ' + (narrow.matches ? 'narrow' : 'wide') + ' (' + innerWidth + ' x ' + innerHeight + ')';
+    }
+    narrow.addEventListener('change', showMedia);
+    window.addEventListener('resize', showMedia);
+    showMedia();
+
+    // 4. CSSOM
+    document.getElementById('restyle').addEventListener('click', function () {
+      var style = document.createElement('style');
+      document.head.appendChild(style);
+      style.sheet.insertRule('h1, h2 { color: rgb(41, 128, 185); }', 0);
+    });
+  })();
+</script>
+</body>
+</html>

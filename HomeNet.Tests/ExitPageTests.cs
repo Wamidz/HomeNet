@@ -1,15 +1,18 @@
+using System.Text;
 using HomeNet.Parsing;
+using HomeNet.Scripting.Web;
 
 namespace HomeNet.Tests
 {
-    // Milestone 5 exit test: the hand-made pages in testpages/ (counter, todo list, custom element), loaded from disk,
-    // their scripts run, and then clicked and typed into the way the UI does it (PageDom.Ui*).
+    // The hand-made pages in testpages/, loaded from disk, their scripts run, and then clicked and typed into the
+    // way the UI does it (PageDom.Ui*). Milestone 5: counter, todo list, custom element. Milestone 6: web APIs.
     public class ExitPageTests
     {
-        private static DomTestPage Load(string fileName)
+        private static string PagePath(string fileName) => Path.Combine(AppContext.BaseDirectory, "testpages", fileName);
+
+        private static DomTestPage Load(string fileName, Func<ScriptHttpRequest, ScriptHttpResponse>? server = null)
         {
-            string path = Path.Combine(AppContext.BaseDirectory, "testpages", fileName);
-            var page = new DomTestPage(File.ReadAllText(path));
+            var page = new DomTestPage(File.ReadAllText(PagePath(fileName))) { Server = server };
             page.RunPageScripts();
             page.AssertNoErrors();
             return page;
@@ -115,6 +118,58 @@ namespace HomeNet.Tests
             page.User(dom => dom.UiClick(page.Find("#remove")));
             Assert.EndsWith("connected: Cake 2\ndisconnected: Cake 2\n", Text(page, "#log"));
             Assert.Single(page.Dom.QuerySelectorAll(page.Dom.Document, "#more star-rating"));
+            page.AssertNoErrors();
+        }
+
+        // Serves the files next to the test page, like HomeNet does for a page opened from disk
+        private static ScriptHttpResponse ServeTestFile(ScriptHttpRequest request)
+        {
+            string path = PagePath(Path.GetFileName(request.Url.AbsolutePath));
+            if (!File.Exists(path)) throw new ScriptNetworkException(ScriptNetworkErrorKind.Network, "not found: " + request.Url);
+            return new ScriptHttpResponse
+            {
+                Status = 200,
+                StatusText = "OK",
+                Url = request.Url,
+                Headers = new() { new("content-type", "application/json") },
+                Body = File.ReadAllBytes(path)
+            };
+        }
+
+        [Fact]
+        public void Web_api_page_passes_its_checks_and_works_by_hand()
+        {
+            var page = Load("m6-web-apis.html", ServeTestFile);
+            string[] results = page.Dom.QuerySelectorAll(page.Dom.Document, "#results li").Select(li => li.GetTextContent()).ToArray();
+            Assert.True(results.Length >= 11, string.Join("\n", results));
+            Assert.All(results, line => Assert.StartsWith("PASS", line));
+
+            // Remember me
+            DomNode name = page.Find("#name");
+            page.User(dom => dom.UiInput(name, "Lennert"));
+            page.User(dom => dom.UiClick(page.Find("#login button")));
+            Assert.Equal("Welcome back, Lennert!", Text(page, "#remembered"));
+            Assert.Equal("Lennert", page.LocalStorage.GetItem("m6-name"));
+
+            // Routing: two pushes, then Back
+            page.User(dom => dom.UiClick(page.Find("a[data-view=users]")));
+            page.User(dom => dom.UiClick(page.Find("a[data-view=about]")));
+            Assert.StartsWith("About:", Text(page, "#view"));
+            Assert.Equal(2, page.HistoryChanges.Count);
+            var (usersUrl, _, usersState) = page.HistoryChanges[0];
+            page.PopState(usersUrl, usersState);
+            Assert.StartsWith("Users:", Text(page, "#view"));
+            Assert.Equal("3", Text(page, "#changes"));
+            Assert.Empty(page.Navigations);
+
+            // matchMedia
+            Assert.Contains("wide", Text(page, "#media"));
+            page.Resize(600, 700);
+            Assert.Equal("matchMedia says: narrow (600 x 700)", Text(page, "#media"));
+
+            // CSSOM
+            page.User(dom => dom.UiClick(page.Find("#restyle")));
+            Assert.Equal("rgb(41, 128, 185)", page.Eval("getComputedStyle(document.querySelector('h2')).color"));
             page.AssertNoErrors();
         }
     }

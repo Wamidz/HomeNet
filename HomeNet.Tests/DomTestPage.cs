@@ -2,6 +2,7 @@ using System.Globalization;
 using HomeNet.Parsing;
 using HomeNet.Scripting;
 using HomeNet.Scripting.Dom;
+using HomeNet.Scripting.Web;
 using HomeScript.Runtime;
 using HomeScript.Runtime.Hosting;
 
@@ -9,7 +10,7 @@ namespace HomeNet.Tests
 {
     // A page with HomeNet's live DOM and browser preludes, without WPF: what PageScriptHost sets up, minus the
     // network and the UI. Timers use virtual time, so tests run instantly and in a fixed order.
-    public sealed class DomTestPage : IPageDomHost
+    public sealed class DomTestPage : IPageDomHost, IWebHost, IScriptNetwork
     {
         public const string Url = "https://example.test/app/index.html";
 
@@ -23,8 +24,21 @@ namespace HomeNet.Tests
         public List<(string Url, string Method, Dictionary<string, string>? Fields)> Submissions { get; } = new();
         public Dictionary<string, string> ScriptFiles { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        public DomTestPage(string html = "<!DOCTYPE html><html><head><title>Test</title></head><body></body></html>")
+        // The web side: requests scripts made, a stand-in server that answers them, storage and history
+        public List<ScriptHttpRequest> Requests { get; } = new List<ScriptHttpRequest>();
+        public Func<ScriptHttpRequest, ScriptHttpResponse>? Server { get; set; }
+        public StorageArea LocalStorage { get; }
+        public StorageArea SessionStorage { get; } = new StorageArea("https://example.test");
+        public List<(string Url, bool Replace, int State)> HistoryChanges { get; } = new();
+        public List<int> HistoryGoes { get; } = new List<int>();
+        public int HistoryLength { get; set; } = 1;
+        public double ViewportWidth { get; set; } = 1280;
+        public double ViewportHeight { get; set; } = 800;
+        public WebApi Web { get; private set; } = null!;
+
+        public DomTestPage(string html = "<!DOCTYPE html><html><head><title>Test</title></head><body></body></html>", StorageArea? localStorage = null)
         {
+            LocalStorage = localStorage ?? new StorageArea("https://example.test");
             Engine = new JsEngine(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(20) });
             Engine.ConsoleOutput = (level, text) => Console.Add(text);
             _loop.OnError = ex => Errors.Add(Describe(ex));
@@ -97,6 +111,44 @@ namespace HomeNet.Tests
             _loop.RunUntilIdle(maxTasks: 100_000);
         }
 
+        // ---- IWebHost
+        Uri IWebHost.PageUri => new Uri(Url);
+        void IWebHost.Post(Action work) => _loop.Post(work);
+        IScriptNetwork IWebHost.Network => this;
+        StorageArea? IWebHost.LocalStorage => LocalStorage;
+        StorageArea? IWebHost.SessionStorage => SessionStorage;
+        void IWebHost.HistoryChanged(string url, bool replace, int stateId) => HistoryChanges.Add((url, replace, stateId));
+        void IWebHost.HistoryGo(int delta) => HistoryGoes.Add(delta);
+        void IWebHost.Log(string level, string message) => Console.Add(level + ": " + message);
+
+        // The stand-in server answers at once (no Server: every request fails like a network error)
+        Task<ScriptHttpResponse> IScriptNetwork.SendAsync(ScriptHttpRequest request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            if (Server == null) return Task.FromException<ScriptHttpResponse>(new ScriptNetworkException(ScriptNetworkErrorKind.Network, "no server"));
+            try
+            {
+                return Task.FromResult(Server(request));
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException<ScriptHttpResponse>(ex);
+            }
+        }
+
+        // Back/Forward to an entry made with pushState
+        public void PopState(string url, int stateId) =>
+            User(dom => Engine.Call(Engine.GetGlobal("__popState"), JsValue.Undefined, url, stateId));
+
+        public void Resize(double width, double height)
+        {
+            ViewportWidth = width;
+            ViewportHeight = height;
+            Dom.ViewportWidth = width;
+            Dom.ViewportHeight = height;
+            User(dom => Engine.Call(Engine.GetGlobal("__resize"), JsValue.Undefined, width, height));
+        }
+
         public DomNode Find(string selector) => Dom.QuerySelector(Dom.Document, selector) ?? throw new InvalidOperationException("No element matches " + selector);
 
         public void AssertNoErrors()
@@ -125,8 +177,8 @@ namespace HomeNet.Tests
             string Str(JsValue[] a, int i) => i < a.Length && !a[i].IsUndefined ? TypeConverter.ToString(realm, a[i]) : string.Empty;
 
             Fn("now", 0, (t, a) => _loop.Now);
-            Fn("parseUrl", 2, (t, a) => ParseUrl(Str(a, 0), a.Length > 1 && a[1].IsString ? a[1].AsString : null));
-            Fn("withUrlPart", 3, (t, a) => Str(a, 0));
+            Fn("parseUrl", 2, (t, a) => ScriptUrls.Parse(Engine, Str(a, 0), a.Length > 1 && a[1].IsString ? a[1].AsString : null));
+            Fn("withUrlPart", 3, (t, a) => ScriptUrls.WithPart(Str(a, 0), Str(a, 1), Str(a, 2)));
             Fn("navigate", 2, (t, a) => { Navigations.Add(Str(a, 0)); return JsValue.Undefined; });
             Fn("openWindow", 1, (t, a) => { Navigations.Add("open:" + Str(a, 0)); return JsValue.Undefined; });
             Fn("consoleClear", 0, (t, a) => JsValue.Undefined);
@@ -139,44 +191,20 @@ namespace HomeNet.Tests
             Fn("atob", 1, (t, a) => Str(a, 0));
             Fn("btoa", 1, (t, a) => Str(a, 0));
             native.Set("dom", Dom.CreateNativeApi());
+            Web = new WebApi(Engine, this);
+            native.Set("web", Web.CreateNativeApi());
 
             Engine.SetGlobal("__homenet", native);
             try
             {
                 Engine.Evaluate(BrowserPrelude.Source, BrowserPrelude.FileName);
                 Engine.Evaluate(DomPrelude.Source, DomPrelude.FileName);
+                Engine.Evaluate(WebPrelude.Source, WebPrelude.FileName);
             }
             finally
             {
                 Engine.Global.Delete("__homenet");
             }
-        }
-
-        private JsValue ParseUrl(string url, string? baseUrl)
-        {
-            Uri? uri;
-            if (baseUrl != null && Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? baseUri))
-            {
-                if (!Uri.TryCreate(baseUri, url, out uri)) return JsValue.Null;
-            }
-            else if (!Uri.TryCreate(url, UriKind.Absolute, out uri))
-            {
-                return JsValue.Null;
-            }
-            JsObject result = Engine.CreateObject();
-            string host = uri.IsDefaultPort ? uri.IdnHost : uri.IdnHost + ":" + uri.Port.ToString(CultureInfo.InvariantCulture);
-            result.Set("href", uri.AbsoluteUri);
-            result.Set("protocol", uri.Scheme + ":");
-            result.Set("host", host);
-            result.Set("hostname", uri.IdnHost);
-            result.Set("port", uri.IsDefaultPort ? string.Empty : uri.Port.ToString(CultureInfo.InvariantCulture));
-            result.Set("pathname", uri.AbsolutePath);
-            result.Set("search", uri.Query.Length > 1 ? uri.Query : string.Empty);
-            result.Set("hash", uri.Fragment.Length > 1 ? uri.Fragment : string.Empty);
-            result.Set("origin", uri.Scheme + "://" + host);
-            result.Set("username", string.Empty);
-            result.Set("password", string.Empty);
-            return result;
         }
     }
 }

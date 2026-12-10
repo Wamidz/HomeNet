@@ -1030,6 +1030,7 @@ namespace HomeNet.Views
 
             rendered.Page.ViewportWidth = viewport.Width;
             rendered.Page.ViewportHeight = viewport.Height;
+            tab.Scripts?.SetViewport(viewport.Width, viewport.Height);
             rendered.Parser.Render(rendered.Page, tab.Document, rendered.OnNavigate, rendered.Token);
             InvalidateScrollViewerCache();
 
@@ -1063,6 +1064,7 @@ namespace HomeNet.Views
             if (tab == null || index < 0 || index >= tab.History.Count) return;
 
             HistoryEntry entry = tab.History[index];
+            if (TryNavigateWithinPage(tab, index)) return;
             if (!ConfirmResend(entry)) return;
 
             _ = LoadPageAsync(entry.Url, entry.PostData, entry.Method, index, tab);
@@ -1306,6 +1308,9 @@ namespace HomeNet.Views
                 HistoryEntry entry = tab.History[historyIndex.Value];
                 entry.Url = url;          // the address after redirects
                 if (node != null) entry.Node = node;
+                // A fresh load: the entry belongs to the new page, not to the script host that pushed it
+                entry.ScriptHost = null;
+                entry.StateId = 0;
                 tab.HistoryIndex = historyIndex.Value;
                 return tab.HistoryIndex;
             }

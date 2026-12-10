@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Media;
 using HomeNet.Scripting;
+using HomeNet.Scripting.Web;
 
 namespace HomeNet.Views
 {
@@ -15,6 +16,11 @@ namespace HomeNet.Views
 
         // The sidebar node this history entry was rendered into, so Back/Forward restore the right tree position
         public TreeViewItem Node { get; set; }
+
+        // Entries a page made with history.pushState (or a #fragment change) belong to that page's script host:
+        // Back/Forward between them don't load anything, the page gets a popstate event with its state instead
+        public PageScriptHost ScriptHost { get; set; }
+        public int StateId { get; set; }
     }
 
     public class BrowserTabState : INotifyPropertyChanged
@@ -80,6 +86,9 @@ namespace HomeNet.Views
         // The page's JavaScript (null when the page has none running) and the tab's console
         public PageScriptHost Scripts { get; set; }
         public ConsoleLog ConsoleLog { get; } = new ConsoleLog();
+
+        // sessionStorage: kept for as long as the tab is open, one area per site
+        public SessionStorageSet SessionStorage { get; } = new SessionStorageSet();
 
         // PropertyChanged implementation
         public event PropertyChangedEventHandler PropertyChanged;

@@ -8,6 +8,7 @@ using System.Windows.Threading;
 using HomeNet.Parsing;
 using HomeNet.Scripting;
 using HomeNet.Scripting.Dom;
+using HomeNet.Scripting.Web;
 
 namespace HomeNet.Views
 {
@@ -98,7 +99,15 @@ namespace HomeNet.Views
                 },
                 // No user gestures exist yet to tell a click-opened window from a pop-up, so all of them are blocked
                 OpenWindow = url => tab.ConsoleLog.Add(ConsoleEntryKind.Warn, "Blocked a pop-up window: " + url),
-                Render = update => ApplyDomUpdate(tab, host!, update)
+                Render = update => ApplyDomUpdate(tab, host!, update),
+                SessionStorage = tab.SessionStorage,
+                HistoryChanged = (url, replace, stateId) => OnScriptHistoryChanged(tab, host!, url, replace, stateId),
+                HistoryGo = delta =>
+                {
+                    if (ReferenceEquals(tab.Scripts, host)) NavigateHistory(tab, tab.HistoryIndex + delta);
+                },
+                HistoryLength = tab.History.Count + 1,
+                Stylesheets = DownloadedStylesheets(page)
             });
 
             tab.Scripts = host;
@@ -106,6 +115,82 @@ namespace HomeNet.Views
             host.Start();
             host.SetBackground(!ReferenceEquals(tab, ActiveTab));
             return host;
+        }
+
+        // The stylesheets the page has downloaded so far, for getComputedStyle and document.styleSheets
+        private static Dictionary<string, string> DownloadedStylesheets(ParsedPage page)
+        {
+            var sheets = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var pair in page.StylesheetCache)
+            {
+                if (pair.Value.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && pair.Value.Result != null) sheets[pair.Key] = pair.Value.Result;
+            }
+            return sheets;
+        }
+
+        // history.pushState / replaceState / location.hash: the page changed its address without loading anything.
+        // Pushed entries go into the tab's history like any other, marked as belonging to this page.
+        private void OnScriptHistoryChanged(BrowserTabState tab, PageScriptHost host, string url, bool replace, int stateId)
+        {
+            if (!ReferenceEquals(tab.Scripts, host) || tab.HistoryIndex < 0 || tab.HistoryIndex >= tab.History.Count) return;
+
+            HistoryEntry current = tab.History[tab.HistoryIndex];
+            // The entry the page was loaded into is its first one (state 0)
+            if (current.ScriptHost == null)
+            {
+                current.ScriptHost = host;
+                current.StateId = 0;
+            }
+
+            if (replace)
+            {
+                if (!string.Equals(current.Url, url, StringComparison.Ordinal))
+                {
+                    current.Method = "GET";
+                    current.PostData = null!;
+                }
+                current.Url = url;
+                current.StateId = stateId;
+            }
+            else
+            {
+                if (tab.HistoryIndex < tab.History.Count - 1)
+                {
+                    tab.History.RemoveRange(tab.HistoryIndex + 1, tab.History.Count - (tab.HistoryIndex + 1));
+                }
+                tab.History.Add(new HistoryEntry { Url = url, Method = "GET", Node = current.Node, ScriptHost = host, StateId = stateId });
+                tab.HistoryIndex = tab.History.Count - 1;
+            }
+
+            tab.CurrentUrl = url;
+            host.HistoryLength = tab.History.Count;
+            if (ReferenceEquals(tab, ActiveTab))
+            {
+                if (!searchBar.IsKeyboardFocusWithin) searchBar.Text = url;
+                UpdateNavigationButtons();
+            }
+        }
+
+        // Back/Forward between entries the page on screen made itself: no load, the page gets popstate instead.
+        // Returns false when the entry needs a real page load.
+        private bool TryNavigateWithinPage(BrowserTabState tab, int index)
+        {
+            PageScriptHost? host = tab.Scripts;
+            if (host == null || index == tab.HistoryIndex || tab.ShowingError || _loadingTabs.Contains(tab)) return false;
+            if (tab.HistoryIndex < 0 || tab.HistoryIndex >= tab.History.Count) return false;
+            HistoryEntry entry = tab.History[index];
+            if (!ReferenceEquals(entry.ScriptHost, host) || !ReferenceEquals(tab.History[tab.HistoryIndex].ScriptHost, host)) return false;
+
+            tab.HistoryIndex = index;
+            tab.CurrentUrl = entry.Url;
+            host.HistoryLength = tab.History.Count;
+            host.PopState(entry.Url, entry.StateId);
+            if (ReferenceEquals(tab, ActiveTab))
+            {
+                searchBar.Text = entry.Url;
+                UpdateNavigationButtons();
+            }
+            return true;
         }
 
         // Stops the page's scripts (navigation, error page, home page, closing the tab).
