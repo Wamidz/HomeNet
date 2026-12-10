@@ -170,6 +170,13 @@ namespace HomeNet.Tests
                 string json = File.ReadAllText(Path.Combine(folder, "https___persist.example_8920.json"));
                 Assert.Contains("\"origin\":\"https://persist.example:8920\"", json);
                 Assert.Contains("jellyfin_credentials", json);
+
+                // Clear site data: open sites are emptied and saved files of other sites are deleted too
+                File.WriteAllText(Path.Combine(folder, "https___other.example.json"), "{\"origin\":\"https://other.example\",\"items\":[[\"a\",\"1\"]]}");
+                Assert.Equal(2, StorageStore.ClearAll());
+                Assert.Equal(0, area.Count);
+                Assert.Empty(Directory.GetFiles(folder));
+                Assert.Equal(0, StorageStore.Local("https://other.example").Count);
             }
             finally
             {

@@ -135,6 +135,9 @@ namespace HomeNet.Scripting
         private bool _background;
         private bool _renderScheduled;
         private double _lastRender = double.NegativeInfinity;
+        // The UI is still showing the last snapshot: the next waits, so snapshots never pile up faster than the
+        // UI can render them (each is a copy of the whole page; a backlog made big apps slow, then crash)
+        private bool _uiRendering;
 
         public PageScriptHost(PageScriptOptions options)
         {
@@ -727,7 +730,7 @@ namespace HomeNet.Scripting
         // After every task: if the DOM changed, send the UI a snapshot now, or once RenderInterval has passed
         private void AfterTask()
         {
-            if (_dom == null || _background || _renderScheduled || !_dom.HasPendingUpdate || IsDisposed) return;
+            if (_dom == null || _background || _renderScheduled || _uiRendering || !_dom.HasPendingUpdate || IsDisposed) return;
             double wait = _lastRender + RenderInterval - _loop.Now;
             if (wait <= 0)
             {
@@ -744,10 +747,37 @@ namespace HomeNet.Scripting
 
         private void SendUpdate()
         {
-            if (_dom == null || !_dom.HasPendingUpdate) return;
+            if (_dom == null || _uiRendering || !_dom.HasPendingUpdate) return;
             DomRenderUpdate update = _dom.TakeUpdate();
             _lastRender = _loop.Now;
-            OnUiThread(() => _options.Render(update));
+            _uiRendering = true;
+            if (IsDisposed) return;
+            _options.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) return;
+                bool handedOver = false;
+                try
+                {
+                    _options.Render(update);
+                    handedOver = true;
+                }
+                finally
+                {
+                    // A Render that throws must not stop all later updates
+                    if (!handedOver) RenderCompleted();
+                }
+            }));
+        }
+
+        // Thread-safe. The UI calls this once it has shown (or dropped) the snapshot Render gave it; then the
+        // next snapshot can go, after RenderInterval since the last one at the earliest.
+        public void RenderCompleted()
+        {
+            Post(() =>
+            {
+                _uiRendering = false;
+                AfterTask();
+            });
         }
 
         string IPageDomHost.PageUrl => _options.PageUri.AbsoluteUri;

@@ -807,6 +807,11 @@ namespace HomeNet.Views
                         e.Handled = true;
                         break;
 
+                    case Key.Delete when isShift:
+                        ClearSiteData();
+                        e.Handled = true;
+                        break;
+
                     // Page zoom: Ctrl + '+'/'=' or numpad +, Ctrl + '-' or numpad -, Ctrl + 0 resets
                     case Key.OemPlus:
                     case Key.Add:

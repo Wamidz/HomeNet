@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -227,7 +228,20 @@ namespace HomeNet.Views
         // ============================================================== live DOM rendering
 
         // A snapshot of the page's live DOM arrived from its script thread: show it in place of the old one
+        // The host sends the next snapshot only after RenderCompleted, so this always reports back, however it ends.
         private async void ApplyDomUpdate(BrowserTabState tab, PageScriptHost host, DomRenderUpdate update)
+        {
+            try
+            {
+                await ApplyDomUpdateAsync(tab, host, update);
+            }
+            finally
+            {
+                host.RenderCompleted();
+            }
+        }
+
+        private async Task ApplyDomUpdateAsync(BrowserTabState tab, PageScriptHost host, DomRenderUpdate update)
         {
             if (!ReferenceEquals(tab.Scripts, host) || host.IsDisposed) return;
             if (!_renderedPages.TryGetValue(tab, out RenderedPage? rendered) || rendered.Token.IsCancellationRequested) return;

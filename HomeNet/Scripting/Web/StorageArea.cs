@@ -195,6 +195,38 @@ namespace HomeNet.Scripting.Web
             }
         }
 
+        // "Clear site data": empties every site's localStorage, open pages included (they get storage events),
+        // and deletes the saved files of sites not opened since HomeNet started. Returns how many sites had data.
+        public static int ClearAll()
+        {
+            List<StorageArea> open;
+            lock (Lock) open = Areas.Values.ToList();
+            int cleared = 0;
+            foreach (StorageArea area in open)
+            {
+                if (area.Count > 0) cleared++;
+                area.Clear();
+            }
+            Flush();
+            if (InMemoryOnly) return cleared;
+            try
+            {
+                string? directory = Directory;
+                if (directory == null || !System.IO.Directory.Exists(directory)) return cleared;
+                foreach (string file in System.IO.Directory.GetFiles(directory, "*.json"))
+                {
+                    File.Delete(file);
+                    cleared++;
+                }
+                foreach (string file in System.IO.Directory.GetFiles(directory, "*.tmp")) File.Delete(file);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                System.Diagnostics.Debug.WriteLine($"[HomeNet] Couldn't delete saved localStorage: {ex.Message}");
+            }
+            return cleared;
+        }
+
         // Writes every changed area now
         public static void Flush()
         {
@@ -315,6 +347,14 @@ namespace HomeNet.Scripting.Web
                 }
                 return area;
             }
+        }
+
+        // Empties the tab's sessionStorage for every site
+        public void ClearAll()
+        {
+            List<StorageArea> areas;
+            lock (_areas) areas = _areas.Values.ToList();
+            foreach (StorageArea area in areas) area.Clear();
         }
     }
 }

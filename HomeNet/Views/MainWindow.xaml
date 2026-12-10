@@ -223,6 +223,14 @@
                                 Style="{StaticResource Chrome.IconButton}"
                                 ToolTip="Show 2D map"
                                 Click="ToggleSiteMap_Click"/>
+                        <!-- Forget cookies and site storage (Ctrl+Shift+Delete); temporary spot until the settings page -->
+                        <Button x:Name="clearSiteDataButton"
+                                DockPanel.Dock="Right"
+                                Content="&#xE74D;"
+                                Width="26" Height="26" FontSize="13"
+                                Style="{StaticResource Chrome.IconButton}"
+                                ToolTip="Clear cookies and site data (Ctrl+Shift+Delete)"
+                                Click="ClearSiteData_Click"/>
                         <!-- JavaScript console for the active tab (F12 or Ctrl+Shift+J) -->
                         <Button x:Name="consoleToggleButton"
                                 DockPanel.Dock="Right"
