@@ -18,6 +18,9 @@ namespace HomeScript.Runtime
         // Used by Object.prototype.toString: [object Array], [object Function], ...
         public virtual string ClassName => "Object";
 
+        // What console.log shows for this object instead of its properties; null for the usual display.
+        public virtual string? InspectOverride => null;
+
         protected int OwnPropertyCount => _properties?.Count ?? 0;
 
         // ------------------------------------------------------------------ own properties

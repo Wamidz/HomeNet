@@ -50,10 +50,21 @@ namespace HomeNet.Parsing
             List<CssRule> activeRules = page.Rules.Where(rule => rule.MatchesMedia(page.ViewportWidth, page.ViewportHeight)).ToList();
             var renderer = new FlowDocumentRenderer(activeRules, onNavigate, page.BaseUrl, cancellationToken, page.ViewportWidth)
             {
-                ImageCache = page.ImageCache
+                ImageCache = page.ImageCache,
+                Events = page.Events
             };
             renderer.Render(page.Document, flowDoc);
+            page.RenderedControls = renderer.Controls;
             page.RenderTime = stopwatch.Elapsed;
+        }
+
+        // A script added, removed or changed <style> / <link rel=stylesheet> elements: gathers page.Document's CSS
+        // again. Stylesheets downloaded before come from the page's cache.
+        public async Task RecollectStylesAsync(ParsedPage page, CancellationToken cancellationToken = default)
+        {
+            _cssParser.ViewportWidth = page.ViewportWidth;
+            _cssParser.ViewportHeight = page.ViewportHeight;
+            page.Rules = await CollectStyleRulesAsync(page.Document, page.BaseUrl, page, cancellationToken);
         }
 
         // Honors <base href="..."> so relative links and images resolve the way the author intended
@@ -108,7 +119,12 @@ namespace HomeNet.Parsing
                     if (Uri.TryCreate(baseUri, href, out Uri cssUri) &&
                         (cssUri.Scheme == Uri.UriSchemeHttp || cssUri.Scheme == Uri.UriSchemeHttps || (cssUri.IsFile && baseUri.IsFile)))
                     {
-                        sources.Add(DownloadStylesheetAsync(cssUri, cancellationToken));
+                        if (!page.StylesheetCache.TryGetValue(cssUri.AbsoluteUri, out Task<string> download) || download.IsCanceled)
+                        {
+                            download = DownloadStylesheetAsync(cssUri, cancellationToken);
+                            page.StylesheetCache[cssUri.AbsoluteUri] = download;
+                        }
+                        sources.Add(download);
                         sourceMedia.Add(node.GetAttribute("media"));
                         sourceUrls.Add(cssUri);
                         externalCount++;
@@ -229,6 +245,15 @@ namespace HomeNet.Parsing
 
         // Decoded images of this page, shared by every layout of it, so a re-layout after a resize doesn't download them again
         public Dictionary<string, Task<BitmapSource>> ImageCache { get; } = new Dictionary<string, Task<BitmapSource>>(StringComparer.Ordinal);
+
+        // External stylesheets by URL, so collecting the CSS again (after a script changed the page's styles) doesn't download them twice
+        public Dictionary<string, Task<string>> StylesheetCache { get; } = new Dictionary<string, Task<string>>(StringComparer.Ordinal);
+
+        // Where clicks and typing go once the page's scripts run (Sink stays null for pages without scripts)
+        public DomEventRoute Events { get; } = new DomEventRoute();
+
+        // The form controls of the last render with the nodes they show (to restore focus after a re-render)
+        public List<KeyValuePair<DomNode, System.Windows.Controls.Control>> RenderedControls { get; set; } = new List<KeyValuePair<DomNode, System.Windows.Controls.Control>>();
 
         public int StylesheetCount { get; set; }
         public TimeSpan HtmlParseTime { get; set; }

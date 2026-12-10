@@ -30,6 +30,10 @@ namespace HomeScript.Runtime
             JsObject obj = value.AsObject;
             if (seen.Contains(obj)) return "[Circular]";
 
+            // Host objects can describe themselves (HomeNet shows DOM nodes as their markup)
+            string? custom = obj.InspectOverride;
+            if (custom != null) return custom;
+
             switch (obj)
             {
                 case JsFunction fn:

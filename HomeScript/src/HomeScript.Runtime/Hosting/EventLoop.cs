@@ -44,6 +44,10 @@ namespace HomeScript.Runtime.Hosting
 
         public int TasksRun { get; private set; }
 
+        // Runs on the loop thread after every task (and its promise jobs), for host bookkeeping such as
+        // HomeNet's batched re-render. Errors go to OnError.
+        public Action? AfterTask { get; set; }
+
         // Milliseconds since the loop was created (virtual or real), for performance.now().
         public double Now => VirtualTime ? _virtualNow : _clock.Elapsed.TotalMilliseconds;
 
@@ -210,6 +214,17 @@ namespace HomeScript.Runtime.Hosting
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 OnError?.Invoke(ex);
+            }
+            if (AfterTask != null && !cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    AfterTask();
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    OnError?.Invoke(ex);
+                }
             }
             return true;
         }

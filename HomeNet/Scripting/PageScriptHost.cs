@@ -13,6 +13,7 @@ using System.Windows;
 using System.Windows.Threading;
 using HomeNet.Networking;
 using HomeNet.Parsing;
+using HomeNet.Scripting.Dom;
 using HomeScript.Runtime;
 using HomeScript.Runtime.Hosting;
 using HomeScript.Syntax;
@@ -25,6 +26,8 @@ namespace HomeNet.Scripting
     {
         public Uri PageUri { get; init; } = null!;
         public string BaseUrl { get; init; } = string.Empty;   // after <base href>, for resolving script src
+
+        // The page's live DOM: a copy of the rendered tree that from now on belongs to the script thread
         public DomNode Document { get; init; } = null!;
         public string Title { get; init; } = string.Empty;
         public string Referrer { get; init; } = string.Empty;
@@ -41,6 +44,15 @@ namespace HomeNet.Scripting
 
         // Called on the UI thread for window.open(url).
         public Action<string> OpenWindow { get; init; } = url => { };
+
+        // Called on the UI thread when a form was submitted and no script stopped it: url, "GET" or "POST", POST fields.
+        public Action<string, string, Dictionary<string, string>?> SubmitForm { get; init; } = (url, method, fields) => { };
+
+        // False for a host started just for the console: the page's own scripts don't run.
+        public bool RunPageScripts { get; init; } = true;
+
+        // Called on the UI thread with a new snapshot of the live DOM to render (batched, at most every 100 ms).
+        public Action<DomRenderUpdate> Render { get; init; } = update => { };
     }
 
     // Runs one page's JavaScript. Each page gets its own script thread, which owns the page's JsEngine and runs
@@ -54,7 +66,11 @@ namespace HomeNet.Scripting
     // in document order, then defer scripts, then DOMContentLoaded; async scripts run as soon as they arrive;
     // load fires once everything has run. All src downloads start at once. type="module" scripts are skipped
     // (HomeScript has no modules yet), so nomodule fallbacks run instead, like in an older browser.
-    public sealed class PageScriptHost : IDisposable
+    //
+    // The live DOM (PageDom) belongs to the script thread. After each task that changed it, the host sends the UI
+    // a snapshot to render (at most every 100 ms, and not at all while the tab is in the background). What the
+    // user does in the rendered page comes back through IDomEventSink and becomes DOM events on the script thread.
+    public sealed class PageScriptHost : IDisposable, IPageDomHost, IDomEventSink
     {
         // The interpreter recurses on the C# stack, so scripts get a thread with a large one (as the CLI does)
         private const int ScriptThreadStackSize = 256 * 1024 * 1024;
@@ -64,6 +80,9 @@ namespace HomeNet.Scripting
         // One task (a script file, a timer callback, an event) may not run longer than this
         private static readonly TimeSpan TaskTimeLimit = TimeSpan.FromSeconds(10);
         private static readonly TimeSpan ScriptDownloadBudget = TimeSpan.FromSeconds(30);
+
+        // Snapshots for the UI are at least this far apart, so a burst of DOM changes renders once
+        private const double RenderInterval = 100;
 
         private static readonly HashSet<string> JavaScriptTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -81,14 +100,21 @@ namespace HomeNet.Scripting
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly EventLoop _loop = new EventLoop();
         private JsEngine? _engine;
+        private PageDom? _dom;
         private Thread? _thread;
         private int _disposed;
+
+        // Script thread only: batched rendering
+        private bool _background;
+        private bool _renderScheduled;
+        private double _lastRender = double.NegativeInfinity;
 
         public PageScriptHost(PageScriptOptions options)
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _console = options.Console;
             _loop.OnError = ReportError;
+            _loop.AfterTask = AfterTask;
         }
 
         public Uri PageUri => _options.PageUri;
@@ -110,14 +136,30 @@ namespace HomeNet.Scripting
                 Priority = ThreadPriority.BelowNormal
             };
             _thread.Start();
-            _ = RunPageScriptsAsync();
+            if (_options.RunPageScripts)
+            {
+                _ = RunPageScriptsAsync();
+            }
+            else
+            {
+                Post(() =>
+                {
+                    _dom!.Loading = false;
+                    CallGlobal("__setReadyState", "complete");
+                });
+            }
         }
 
         // Background tabs: timers and requestAnimationFrame slow down to once a second, like other browsers.
+        // A background tab also stops rendering; it catches up when it comes back to the front.
         public void SetBackground(bool background)
         {
             _loop.MinimumTimerDelay = background ? 1000 : 0;
-            Post(() => CallGlobal("__setVisible", !background));
+            Post(() =>
+            {
+                _background = background;
+                CallGlobal("__setVisible", !background);
+            });
         }
 
         // Thread-safe: queues work for the script thread.
@@ -162,6 +204,7 @@ namespace HomeNet.Scripting
                     _ => ConsoleEntryKind.Log
                 }, text);
                 _loop.InstallTimerGlobals(_engine);
+                _dom = new PageDom(_engine, _options.Document, this);
                 InstallBrowserGlobals(_engine);
                 _loop.Run(_cts.Token);
             }
@@ -242,11 +285,13 @@ namespace HomeNet.Scripting
             Fn("setCookie", 1, (t, a) => { SetDocumentCookie(Str(a, 0)); return JsValue.Undefined; });
             Fn("atob", 1, (t, a) => Atob(realm, Str(a, 0)));
             Fn("btoa", 1, (t, a) => Btoa(realm, Str(a, 0)));
+            native.Set("dom", _dom!.CreateNativeApi());
 
             engine.SetGlobal("__homenet", native);
             try
             {
                 engine.Evaluate(BrowserPrelude.Source, BrowserPrelude.FileName);
+                engine.Evaluate(DomPrelude.Source, DomPrelude.FileName);
             }
             finally
             {
@@ -272,6 +317,7 @@ namespace HomeNet.Scripting
 
         private sealed class PageScript
         {
+            public DomNode Element = null!;  // the live <script> element (document.currentScript while it runs)
             public string? Inline;           // null for src scripts
             public Uri? Src;
             public string Name = string.Empty; // file name shown in errors and stack traces
@@ -285,7 +331,9 @@ namespace HomeNet.Scripting
             CancellationToken token = _cts.Token;
             try
             {
-                List<PageScript> scripts = CollectScripts();
+                // The live tree belongs to the script thread, so the scripts are collected there
+                List<PageScript> scripts = new List<PageScript>();
+                await OnScriptThreadAsync(() => scripts = CollectScripts(), token).ConfigureAwait(false);
                 foreach (PageScript script in scripts)
                 {
                     if (script.Src != null) script.Download = DownloadScriptAsync(script.Src, token);
@@ -313,6 +361,7 @@ namespace HomeNet.Scripting
 
                 await OnScriptThreadAsync(() =>
                 {
+                    _dom!.Loading = false;
                     CallGlobal("__setReadyState", "interactive");
                     DispatchEvent("document", "DOMContentLoaded");
                 }, token).ConfigureAwait(false);
@@ -335,11 +384,10 @@ namespace HomeNet.Scripting
             }
         }
 
-        // For scripts a page adds at runtime (webpack chunks append <script src> elements): downloads src, runs it
-        // on the script thread, then calls completed(true) there, or completed(false) if it couldn't be loaded,
-        // so the caller can fire the element's load or error event. The live DOM (milestone 5) calls this when a
-        // script element is inserted into the document.
-        public void LoadInjectedScript(string src, Action<bool> completed)
+        // IPageDomHost: a <script src> a page inserted (webpack chunks, JSONP, analytics). Downloads src, runs it on
+        // the script thread as that element (document.currentScript), then calls completed(true) there, or
+        // completed(false) if it couldn't be loaded, so PageDom can fire the element's load or error event.
+        public void LoadScript(DomNode element, string src, Action<bool> completed)
         {
             Uri baseUri = Uri.TryCreate(_options.BaseUrl, UriKind.Absolute, out Uri? b) ? b : _options.PageUri;
             if (src.StartsWith("//")) src = baseUri.Scheme + ":" + src;
@@ -363,12 +411,18 @@ namespace HomeNet.Scripting
                 ParseResult parsed = Parser.Parse(new SourceText(code, name));
                 Post(() =>
                 {
+                    _dom!.CurrentScript = element;
                     try
                     {
                         _engine!.Execute(parsed);
                     }
+                    catch (Exception ex) when (ex is JavaScriptException || ex is ScriptSyntaxException)
+                    {
+                        ReportError(ex);
+                    }
                     finally
                     {
+                        _dom.CurrentScript = null;
                         // Like browsers: a script that throws still counts as loaded
                         completed(true);
                     }
@@ -379,13 +433,13 @@ namespace HomeNet.Scripting
         private async Task RunWhenDownloadedAsync(PageScript script, CancellationToken token)
         {
             string? code = await script.Download!.ConfigureAwait(false);
-            if (code != null) await ExecuteAsync(code, script.Name, token).ConfigureAwait(false);
+            if (code != null) await ExecuteAsync(code, script, token).ConfigureAwait(false);
         }
 
         private async Task RunInOrderAsync(PageScript script, CancellationToken token)
         {
             string? code = script.Inline ?? (script.Download != null ? await script.Download.ConfigureAwait(false) : null);
-            if (code != null) await ExecuteAsync(code, script.Name, token).ConfigureAwait(false);
+            if (code != null) await ExecuteAsync(code, script, token).ConfigureAwait(false);
         }
 
         private List<PageScript> CollectScripts()
@@ -429,6 +483,7 @@ namespace HomeNet.Scripting
                     }
                     result.Add(new PageScript
                     {
+                        Element = node,
                         Src = uri,
                         Name = uri.IsFile ? Path.GetFileName(uri.LocalPath) : uri.AbsoluteUri,
                         Async = node.HasAttribute("async"),
@@ -441,7 +496,7 @@ namespace HomeNet.Scripting
                     if (string.IsNullOrWhiteSpace(code)) continue;
                     inlineCount++;
                     // Inline scripts can't be async or defer
-                    result.Add(new PageScript { Inline = code, Name = $"{PageName()} (inline script {inlineCount})" });
+                    result.Add(new PageScript { Element = node, Inline = code, Name = $"{PageName()} (inline script {inlineCount})" });
                 }
             }
             return result;
@@ -461,11 +516,22 @@ namespace HomeNet.Scripting
         private bool MayLoad(Uri uri) =>
             uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || (uri.IsFile && _options.PageUri.IsFile);
 
-        // Parses off the script thread (it can take a while for big bundles), then runs on it.
-        private Task ExecuteAsync(string code, string name, CancellationToken token)
+        // Parses off the script thread (it can take a while for big bundles), then runs on it as its element.
+        private Task ExecuteAsync(string code, PageScript script, CancellationToken token)
         {
-            ParseResult parsed = Parser.Parse(new SourceText(code, name));
-            return OnScriptThreadAsync(() => _engine!.Execute(parsed), token);
+            ParseResult parsed = Parser.Parse(new SourceText(code, script.Name));
+            return OnScriptThreadAsync(() =>
+            {
+                _dom!.CurrentScript = script.Element;
+                try
+                {
+                    _engine!.Execute(parsed);
+                }
+                finally
+                {
+                    _dom.CurrentScript = null;
+                }
+            }, token);
         }
 
         // Posts work to the script thread and completes when it has run (errors are reported, not thrown).
@@ -541,9 +607,77 @@ namespace HomeNet.Scripting
             return reader.ReadToEnd();
         }
 
+        // ============================================================== live DOM: rendering and user actions
+
+        // After every task: if the DOM changed, send the UI a snapshot now, or once RenderInterval has passed
+        private void AfterTask()
+        {
+            if (_dom == null || _background || _renderScheduled || !_dom.HasPendingUpdate || IsDisposed) return;
+            double wait = _lastRender + RenderInterval - _loop.Now;
+            if (wait <= 0)
+            {
+                SendUpdate();
+                return;
+            }
+            _renderScheduled = true;
+            _loop.SetTimer(() =>
+            {
+                _renderScheduled = false;
+                if (!_background) SendUpdate();
+            }, wait, repeat: false);
+        }
+
+        private void SendUpdate()
+        {
+            if (_dom == null || !_dom.HasPendingUpdate) return;
+            DomRenderUpdate update = _dom.TakeUpdate();
+            _lastRender = _loop.Now;
+            OnUiThread(() => _options.Render(update));
+        }
+
+        string IPageDomHost.PageUrl => _options.PageUri.AbsoluteUri;
+
+        string IPageDomHost.BaseUrl => string.IsNullOrEmpty(_options.BaseUrl) ? _options.PageUri.AbsoluteUri : _options.BaseUrl;
+
+        void IPageDomHost.Log(string level, string message) => _console.Add(level switch
+        {
+            "error" => ConsoleEntryKind.Error,
+            "warn" => ConsoleEntryKind.Warn,
+            _ => ConsoleEntryKind.Info
+        }, message);
+
+        void IPageDomHost.SubmitForm(string url, string method, Dictionary<string, string> fields) =>
+            OnUiThread(() => _options.SubmitForm(url, method, fields));
+
+        // IDomEventSink (UI thread): the rendered node's live counterpart gets the events on the script thread
+
+        private void OnLiveNode(DomNode rendered, Action<PageDom, DomNode> action)
+        {
+            DomNode? live = rendered?.ScriptNode;
+            if (live == null) return;
+            Post(() =>
+            {
+                if (_dom != null) action(_dom, live);
+            });
+        }
+
+        void IDomEventSink.Click(DomNode node) => OnLiveNode(node, (dom, live) => dom.UiClick(live));
+
+        void IDomEventSink.Toggle(DomNode node, bool isChecked) => OnLiveNode(node, (dom, live) => dom.UiToggle(live, isChecked));
+
+        void IDomEventSink.Input(DomNode node, string value) => OnLiveNode(node, (dom, live) => dom.UiInput(live, value));
+
+        void IDomEventSink.Change(DomNode node, string value) => OnLiveNode(node, (dom, live) => dom.UiChange(live, value));
+
+        void IDomEventSink.Key(DomNode node, string type, string key, string code, int keyCode, DomKeyModifiers modifiers) =>
+            OnLiveNode(node, (dom, live) => dom.UiKey(live, type, key, code, keyCode, modifiers));
+
+        void IDomEventSink.Focus(DomNode node, bool focused) => OnLiveNode(node, (dom, live) => dom.UiFocus(live, focused));
+
         // ============================================================== errors
 
-        private void ReportError(Exception ex)
+        // IPageDomHost too: errors from listeners, callbacks and inserted scripts
+        public void ReportError(Exception ex)
         {
             switch (ex)
             {

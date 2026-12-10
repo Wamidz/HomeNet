@@ -14,7 +14,7 @@ Here is the master plan for bringing HomeNet to life, step by step:
 * [X] **HTTP Packet Fetching:** Writing the networking logic to establish connections and pull raw HTML packets from servers.
 * [x] **HTML Renderer:** Parsing markup text and turning it into actual visual UI elements inside the application. **(Working on it)**
 * [x] **CSS Renderer:** Adding styling support so websites don't look like an unformatted text document. **(Working on it)**
-* [ ] **JavaScript Interpreter:** Integrating an external engine (or attempting to write a custom one and descending straight into madness). **(Working on it)** It's [HomeScript](HomeScript/README.md), written from scratch. Page scripts already run on their own thread, with timers and a console in the sidebar (F12). The live DOM comes next.
+* [ ] **JavaScript Interpreter:** Integrating an external engine (or attempting to write a custom one and descending straight into madness). **(Working on it)** It's [HomeScript](HomeScript/README.md), written from scratch. Page scripts run on their own thread, with timers and a console in the sidebar (F12), and they can change the page through a live DOM: events, innerHTML, MutationObserver and custom elements. Networking for scripts (XHR, storage, history) comes next.
 
 ---
 

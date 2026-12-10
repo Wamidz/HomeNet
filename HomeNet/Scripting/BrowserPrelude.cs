@@ -1,10 +1,10 @@
 namespace HomeNet.Scripting
 {
     // JavaScript that runs before a page's own scripts and builds the browser globals on top of the natives
-    // PageScriptHost provides (passed in as `native`). It covers what milestone 4 owns: window/self, events on
-    // window and document, location (navigation and hash changes), navigator, screen, performance.now,
-    // requestAnimationFrame, alert/confirm/prompt, document.cookie and the rest of the console API.
-    // The live DOM (document.createElement, getElementById, ...) arrives with milestone 5.
+    // PageScriptHost provides (passed in as `native`): window/self, events and their dispatch through the DOM tree,
+    // location (navigation and hash changes), the document object's page-level properties, navigator, screen,
+    // performance.now, requestAnimationFrame, alert/confirm/prompt, document.cookie and the rest of the console API.
+    // The element side of the DOM is PageDom (native.dom) plus DomPrelude, which runs right after this.
     internal static class BrowserPrelude
     {
         public const string FileName = "<homenet-prelude>";
@@ -69,55 +69,125 @@ namespace HomeNet.Scripting
     var MessageEvent = subEvent('MessageEvent', [['data', null], ['origin', ''], ['source', null]]);
 
     function EventTarget() { hidden(this, '_listeners', {}); }
+    function captureOf(options) { return typeof options === 'boolean' ? options : !!(options && options.capture); }
     EventTarget.prototype.addEventListener = function (type, listener, options) {
         if (listener == null) return;
         if (!this._listeners) hidden(this, '_listeners', {});
-        var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
+        var capture = captureOf(options);
+        type = String(type);
         var list = this._listeners[type] || (this._listeners[type] = []);
         for (var i = 0; i < list.length; i++) if (list[i].listener === listener && list[i].capture === capture) return;
-        list.push({ listener: listener, capture: capture, once: !!(options && typeof options === 'object' && options.once) });
+        var signal = options && typeof options === 'object' ? options.signal : null;
+        if (signal && signal.aborted) return;
+        var entry = { listener: listener, capture: capture, once: !!(options && typeof options === 'object' && options.once), removed: false };
+        list.push(entry);
+        if (signal && typeof signal.addEventListener === 'function') {
+            var target = this;
+            signal.addEventListener('abort', function () { target.removeEventListener(type, listener, capture); });
+        }
     };
     EventTarget.prototype.removeEventListener = function (type, listener, options) {
         var list = this._listeners && this._listeners[type];
         if (!list) return;
-        var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
+        var capture = captureOf(options);
         for (var i = 0; i < list.length; i++) {
-            if (list[i].listener === listener && list[i].capture === capture) { list.splice(i, 1); return; }
+            if (list[i].listener === listener && list[i].capture === capture) {
+                list[i].removed = true;
+                list.splice(i, 1);
+                return;
+            }
         }
     };
-    // Window and document have no parents yet, so dispatch is target-only. Errors in one listener are reported
-    // to the console and the remaining listeners still run, like in browsers.
-    EventTarget.prototype.dispatchEvent = function (event) {
-        if (!(event instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
-        event.target = this;
-        event.currentTarget = this;
-        event.eventPhase = 2;
-        var list = this._listeners && this._listeners[event.type];
-        if (list) {
+
+    // Inline handlers: el.onclick = fn, or <button onclick="..."> compiled on first use like browsers do
+    var bodyHandlerEvents = { load: 1, unload: 1, beforeunload: 1, hashchange: 1, popstate: 1, resize: 1, message: 1, online: 1, offline: 1, pageshow: 1, pagehide: 1, storage: 1 };
+    function handlerFor(target, type) {
+        var handler = target['on' + type];
+        if (typeof handler === 'function') return handler;
+        var element = target;
+        if (target === global) {
+            if (!bodyHandlerEvents[type] || !global.document || !global.document.body) return null;
+            element = global.document.body;
+        }
+        if (!element.getAttribute || !native.dom.isNode(element)) return null;
+        var code = element.getAttribute('on' + type);
+        if (code === null || code === '') return null;
+        var cache = element.__inlineHandlers || (hidden(element, '__inlineHandlers', {}), element.__inlineHandlers);
+        var cached = cache[type];
+        if (cached && cached.code === code) return cached.fn;
+        var fn;
+        try {
+            fn = new Function('event', code);
+        } catch (e) {
+            native.reportError(e);
+            fn = null;
+        }
+        cache[type] = { code: code, fn: fn };
+        return fn;
+    }
+
+    function invokeListeners(target, event, phase) {
+        event.currentTarget = target;
+        event.eventPhase = phase;
+        var list = target._listeners && target._listeners[event.type];
+        if (list && list.length) {
             list = list.slice();
             for (var i = 0; i < list.length && !event._stopNow; i++) {
                 var entry = list[i];
-                if (entry.once) this.removeEventListener(event.type, entry.listener, entry.capture);
+                if (entry.removed) continue;
+                if (phase === 1 && !entry.capture) continue;
+                if (phase === 3 && entry.capture) continue;
+                if (entry.once) target.removeEventListener(event.type, entry.listener, entry.capture);
                 try {
-                    if (typeof entry.listener === 'function') entry.listener.call(this, event);
+                    if (typeof entry.listener === 'function') entry.listener.call(target, event);
                     else if (entry.listener && typeof entry.listener.handleEvent === 'function') entry.listener.handleEvent(event);
                 } catch (e) {
                     native.reportError(e);
                 }
             }
         }
-        var handler = this['on' + event.type];
-        if (typeof handler === 'function' && !event._stopNow) {
-            try {
-                if (handler.call(this, event) === false) event.preventDefault();
-            } catch (e) {
-                native.reportError(e);
+        if (phase !== 1 && !event._stopNow) {
+            var handler = handlerFor(target, event.type);
+            if (handler) {
+                try {
+                    var result = handler.call(target, event);
+                    if (result === false) event.preventDefault();
+                } catch (e) {
+                    native.reportError(e);
+                }
             }
         }
-        event.eventPhase = 0;
-        event.currentTarget = null;
+    }
+
+    // DOM event dispatch: capture from the window down to the target, then the target, then bubbling back up.
+    // Errors in one listener are reported to the console and the remaining listeners still run, like in browsers.
+    EventTarget.prototype.dispatchEvent = function (event) {
+        if (!(event instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
+        if (event._dispatching) throw new global.DOMException("Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.", 'InvalidStateError');
+        var path = [this];
+        if (native.dom.isNode(this)) {
+            for (var node = this.parentNode; node; node = node.parentNode) path.push(node);
+            if (path[path.length - 1] === document) path.push(global);
+        }
+        hidden(event, '_dispatching', true);
+        hidden(event, '_path', path);
+        event._stop = false;
+        event._stopNow = false;
+        event.target = this;
+        try {
+            for (var i = path.length - 1; i > 0 && !event._stop; i--) invokeListeners(path[i], event, 1);
+            if (!event._stop) invokeListeners(path[0], event, 2);
+            if (event.bubbles) {
+                for (var j = 1; j < path.length && !event._stop; j++) invokeListeners(path[j], event, 3);
+            }
+        } finally {
+            event._dispatching = false;
+            event.eventPhase = 0;
+            event.currentTarget = null;
+        }
         return !event.defaultPrevented;
     };
+    Event.prototype.composedPath = function () { return this._path ? this._path.slice() : []; };
 
     // ---- Location ------------------------------------------------------------------------------------------
     var current = native.parseUrl(native.page.url, null);
@@ -155,25 +225,26 @@ namespace HomeNet.Scripting
     hidden(Location.prototype, 'valueOf', function () { return this; });
     var location = new Location();
 
-    // ---- Document (events, readyState, cookie; the element tree comes in milestone 5) ------------------------
-    function Document() { EventTarget.call(this); }
-    Document.prototype = Object.create(EventTarget.prototype);
-    hidden(Document.prototype, 'constructor', Document);
-    var document = new Document();
+    // ---- Document: the live DOM's document object (PageDom); the DOM prelude adds the rest of the DOM -------
+    var dom = native.dom;
+    Object.setPrototypeOf(dom.ctors.Node.prototype, EventTarget.prototype);
+    Object.setPrototypeOf(dom.ctors.Node, EventTarget);
+    var document = dom.document;
     var readyState = 'loading';
-    var title = native.page.title;
     getter(document, 'readyState', function () { return readyState; });
     getter(document, 'URL', function () { return current.href; });
     getter(document, 'documentURI', function () { return current.href; });
     getter(document, 'location', function () { return location; }, function (v) { setLocation(v); });
-    getter(document, 'title', function () { return title; }, function (v) { title = String(v); });
     getter(document, 'cookie', function () { return native.getCookie(); }, function (v) { native.setCookie(String(v)); });
     getter(document, 'defaultView', function () { return global; });
+    getter(document, 'domain', function () { return current.hostname; });
     document.referrer = native.page.referrer;
     document.characterSet = 'UTF-8';
     document.charset = 'UTF-8';
+    document.inputEncoding = 'UTF-8';
     document.compatMode = 'CSS1Compat';
     document.contentType = 'text/html';
+    document.designMode = 'off';
     document.visibilityState = 'visible';
     document.hidden = false;
     document.hasFocus = function () { return true; };
@@ -182,7 +253,8 @@ namespace HomeNet.Scripting
         document.dispatchEvent(new Event('readystatechange'));
     });
     hidden(global, '__fireEvent', function (target, type) {
-        (target === 'document' ? document : global).dispatchEvent(new Event(type));
+        // DOMContentLoaded bubbles from the document to the window, where many scripts listen for it
+        (target === 'document' ? document : global).dispatchEvent(new Event(type, { bubbles: target === 'document' }));
     });
     hidden(global, '__setVisible', function (visible) {
         var state = visible ? 'visible' : 'hidden';
@@ -234,7 +306,7 @@ namespace HomeNet.Scripting
         scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
         Event: Event, CustomEvent: CustomEvent, ErrorEvent: ErrorEvent, HashChangeEvent: HashChangeEvent,
         PopStateEvent: PopStateEvent, PromiseRejectionEvent: PromiseRejectionEvent, MessageEvent: MessageEvent,
-        EventTarget: EventTarget, Location: Location, Document: Document, HTMLDocument: Document,
+        EventTarget: EventTarget, Location: Location,
         alert: function (message) { native.alert(message === undefined ? '' : String(message)); },
         confirm: function (message) { return native.confirm(message === undefined ? '' : String(message)); },
         prompt: function (message, value) { return native.prompt(message === undefined ? '' : String(message), value === undefined ? '' : String(value)); },

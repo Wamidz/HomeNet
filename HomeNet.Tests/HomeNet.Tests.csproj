@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		Tests for the parts of HomeNet that don't need WPF: the HTML parser and the live DOM that page scripts use
+		(milestone 5). The WPF app can't be referenced from a plain net10.0 test project, so the WPF-free source
+		files are compiled in here directly.
+	-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<IsPackable>false</IsPackable>
+		<IsTestProject>true</IsTestProject>
+		<!-- The linked parser files predate nullable annotations -->
+		<NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS8632</NoWarn>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+		<PackageReference Include="xunit" Version="2.9.3" />
+		<PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Using Include="Xunit" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<Compile Include="..\HomeNet\Parsing\DomNode.cs" Link="Linked\DomNode.cs" />
+		<Compile Include="..\HomeNet\Parsing\DomSerializer.cs" Link="Linked\DomSerializer.cs" />
+		<Compile Include="..\HomeNet\Parsing\HtmlTokenizer.cs" Link="Linked\HtmlTokenizer.cs" />
+		<Compile Include="..\HomeNet\Parsing\HtmlTreeBuilder.cs" Link="Linked\HtmlTreeBuilder.cs" />
+		<Compile Include="..\HomeNet\Parsing\CssSelector.cs" Link="Linked\CssSelector.cs" />
+		<Compile Include="..\HomeNet\Parsing\CssRule.cs" Link="Linked\CssRule.cs" />
+		<Compile Include="..\HomeNet\Parsing\CssParser.cs" Link="Linked\CssParser.cs" />
+		<Compile Include="..\HomeNet\Parsing\IDomEventSink.cs" Link="Linked\IDomEventSink.cs" />
+		<Compile Include="..\HomeNet\Scripting\BrowserPrelude.cs" Link="Linked\BrowserPrelude.cs" />
+		<Compile Include="..\HomeNet\Scripting\Dom\*.cs" Link="Linked\Dom\%(Filename)%(Extension)" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- The milestone 5 exit test pages, which ExitPageTests load and click through -->
+		<None Include="..\testpages\m5-*.html" Link="testpages\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\HomeScript\src\HomeScript.Core\HomeScript.Core.csproj" />
+		<ProjectReference Include="..\HomeScript\src\HomeScript.Runtime\HomeScript.Runtime.csproj" />
+	</ItemGroup>
+
+</Project>

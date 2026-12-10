@@ -66,6 +66,118 @@ namespace HomeNet.Parsing
             return document;
         }
 
+        // innerHTML / insertAdjacentHTML / createContextualFragment: parses markup as the contents of an element.
+        // Returns a DocumentFragment holding the parsed nodes. Inside an SVG element, new elements are SVG too.
+        // html/head/body tags in the markup are ignored, as they are for innerHTML in browsers.
+        public static DomNode ParseFragment(string html, bool svgContext = false)
+        {
+            DomNode fragment = DomNode.CreateDocumentFragment();
+            if (svgContext) fragment.Namespace = DomNode.SvgNamespace;
+            var stack = new List<DomNode> { fragment };
+            var tokens = new HtmlTokenizer().Tokenize(html ?? string.Empty);
+
+            foreach (HtmlToken token in tokens)
+            {
+                switch (token.Type)
+                {
+                    case HtmlTokenType.Text:
+                        stack[stack.Count - 1].AppendChild(DomNode.CreateText(token.Text));
+                        break;
+
+                    case HtmlTokenType.StartTag:
+                        if (token.Name == "html" || token.Name == "head" || token.Name == "body") break;
+                        HandleStartTag(token, stack);
+                        break;
+
+                    case HtmlTokenType.EndTag:
+                        if (token.Name == "html" || token.Name == "head" || token.Name == "body") break;
+                        HandleEndTag(token, stack);
+                        break;
+                }
+            }
+
+            return fragment;
+        }
+
+        // Gives a document the <html><head></head><body></body></html> skeleton every browser DOM has (scripts rely on
+        // document.head and document.body existing). Parse leaves out elements the markup didn't write, so this adds
+        // them: metadata before the first content goes into <head>, everything else into <body>.
+        public static void EnsureDocumentStructure(DomNode document)
+        {
+            DomNode html = null;
+            foreach (DomNode child in document.Children)
+            {
+                if (child.IsElement && child.TagName == "html") { html = child; break; }
+            }
+            if (html == null)
+            {
+                html = DomNode.CreateElement("html");
+                var moved = new List<DomNode>(document.Children);
+                foreach (DomNode child in moved)
+                {
+                    document.RemoveChild(child);
+                    html.InsertChild(html.Children.Count, child);
+                }
+                document.InsertChild(document.Children.Count, html);
+            }
+            else
+            {
+                // Stray nodes next to <html> (whitespace, a comment) are left alone; elements go inside it
+                var stray = new List<DomNode>();
+                foreach (DomNode child in document.Children)
+                {
+                    if (child.IsElement && !ReferenceEquals(child, html)) stray.Add(child);
+                }
+                foreach (DomNode child in stray)
+                {
+                    document.RemoveChild(child);
+                    html.InsertChild(html.Children.Count, child);
+                }
+            }
+
+            DomNode head = null;
+            DomNode body = null;
+            foreach (DomNode child in html.Children)
+            {
+                if (!child.IsElement) continue;
+                if (child.TagName == "head" && head == null) head = child;
+                else if ((child.TagName == "body" || child.TagName == "frameset") && body == null) body = child;
+            }
+
+            if (head == null)
+            {
+                head = DomNode.CreateElement("head");
+                // Leading metadata (<title>, <meta>, <link>, <style>, <script>) belongs in the head
+                var metadata = new List<DomNode>();
+                foreach (DomNode child in html.Children)
+                {
+                    if (ReferenceEquals(child, body)) break;
+                    if (child.IsText && string.IsNullOrWhiteSpace(child.Text)) continue;
+                    if (child.IsElement && HeadElements.Contains(child.TagName) && child.TagName != "noscript" && child.TagName != "template") metadata.Add(child);
+                    else break;
+                }
+                foreach (DomNode child in metadata) html.RemoveChild(child);
+                foreach (DomNode child in metadata) head.InsertChild(head.Children.Count, child);
+                html.InsertChild(0, head);
+            }
+
+            if (body == null)
+            {
+                body = DomNode.CreateElement("body");
+                var content = new List<DomNode>();
+                foreach (DomNode child in html.Children)
+                {
+                    if (!ReferenceEquals(child, head)) content.Add(child);
+                }
+                foreach (DomNode child in content)
+                {
+                    html.RemoveChild(child);
+                    body.InsertChild(body.Children.Count, child);
+                }
+                html.InsertChild(html.Children.Count, body);
+            }
+        }
+
         private static void HandleStartTag(HtmlToken token, List<DomNode> stack)
         {
             string name = token.Name;

@@ -97,6 +97,22 @@ namespace HomeNet.Parsing
         }
         private int _formCounter;
         private readonly double _viewportWidth;
+
+        // Milestone 5: where user actions go on a page that runs scripts. With a sink, links, buttons and forms don't
+        // act by themselves; the page's script sees the click first (null for pages without scripts).
+        private DomEventRoute _events;
+        public DomEventRoute Events { set => _events = value; }
+
+        // The form controls built by the last Render, with their nodes, so the UI can put focus back after a re-render
+        public List<KeyValuePair<DomNode, Control>> Controls { get; } = new List<KeyValuePair<DomNode, Control>>();
+
+        // While the UI restores a control's text or focus after a re-render, the control's handlers stay quiet
+        [ThreadStatic] private static bool t_suppressEvents;
+        public static bool SuppressEvents
+        {
+            get => t_suppressEvents;
+            set => t_suppressEvents = value;
+        }
         private readonly double _pixelsPerDip;
 
         // Only a page opened from disk may show images from disk; a web page must not read local files
@@ -140,6 +156,7 @@ namespace HomeNet.Parsing
         public void Render(DomNode document, FlowDocument flowDoc)
         {
             flowDoc.Blocks.Clear();
+            RenderedNode.AttachClickRoute(flowDoc, _events);
             flowDoc.Background = Brushes.White;
             flowDoc.Foreground = Brushes.Black;
             flowDoc.FontSize = BaseFontSize;
@@ -240,7 +257,32 @@ namespace HomeNet.Parsing
         #region Block rendering
 
         // Renders the children of a block container. Consecutive inline children are gathered into anonymous paragraphs.
+        // Every Block / Inline a render step adds is tagged with the node it came from (RenderedNode), unless a deeper
+        // step already tagged it, so clicks can be mapped back to the deepest element under the mouse.
+        private static void TagNewBlocks(BlockCollection target, Block previousLast, DomNode node)
+        {
+            for (Block block = target.LastBlock; block != null && !ReferenceEquals(block, previousLast); block = block.PreviousBlock)
+            {
+                if (RenderedNode.GetNode(block) == null) RenderedNode.SetNode(block, node);
+            }
+        }
+
+        private static void TagNewInlines(InlineCollection target, Inline previousLast, DomNode node)
+        {
+            for (Inline inline = target.LastInline; inline != null && !ReferenceEquals(inline, previousLast); inline = inline.PreviousInline)
+            {
+                if (RenderedNode.GetNode(inline) == null) RenderedNode.SetNode(inline, node);
+            }
+        }
+
         private void RenderBlockChildren(DomNode parent, BlockCollection target, RenderContext ctx)
+        {
+            Block last = target.LastBlock;
+            RenderBlockChildrenCore(parent, target, ctx);
+            TagNewBlocks(target, last, parent);
+        }
+
+        private void RenderBlockChildrenCore(DomNode parent, BlockCollection target, RenderContext ctx)
         {
             Paragraph pending = null;
             InlineCollection pendingInlines = null;
@@ -333,6 +375,13 @@ namespace HomeNet.Parsing
 
         private void RenderBlockElement(DomNode node, BlockCollection target, RenderContext ctx)
         {
+            Block last = target.LastBlock;
+            RenderBlockElementCore(node, target, ctx);
+            TagNewBlocks(target, last, node);
+        }
+
+        private void RenderBlockElementCore(DomNode node, BlockCollection target, RenderContext ctx)
+        {
             if (ShouldSkip(node)) return;
 
             if (ctx.Depth > MaxRenderDepth)
@@ -388,7 +437,11 @@ namespace HomeNet.Parsing
             if (tag == "a" && ctx.LinkHref == null)
             {
                 string href = node.GetAttribute("href");
-                if (!string.IsNullOrWhiteSpace(href)) childCtx.LinkHref = href;
+                if (!string.IsNullOrWhiteSpace(href))
+                {
+                    childCtx.LinkHref = href;
+                    childCtx.LinkNode = node;
+                }
             }
 
             // <center> and align=center also centre the blocks inside them (tables, sized boxes)
@@ -2590,7 +2643,7 @@ namespace HomeNet.Parsing
         {
             if (string.IsNullOrEmpty(ctx.LinkHref)) return inlines;
 
-            Hyperlink link = CreateHyperlink(ctx.LinkHref);
+            Hyperlink link = CreateHyperlink(ctx.LinkHref, ctx.LinkNode);
             inlines.Add(link);
             return link.Inlines;
         }
@@ -2869,6 +2922,13 @@ namespace HomeNet.Parsing
 
         private void RenderInline(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
         {
+            Inline last = target.LastInline;
+            RenderInlineCore(node, target, ctx, state);
+            TagNewInlines(target, last, node);
+        }
+
+        private void RenderInlineCore(DomNode node, InlineCollection target, RenderContext ctx, InlineState state)
+        {
             if (node.IsText)
             {
                 AppendText(node.Text, target, ctx, state);
@@ -2947,8 +3007,9 @@ namespace HomeNet.Parsing
                     string href = node.GetAttribute("href");
                     if (ctx.LinkHref == null && !string.IsNullOrWhiteSpace(href))
                     {
-                        span = CreateHyperlink(href);
+                        span = CreateHyperlink(href, node);
                         childCtx.LinkHref = href;
+                        childCtx.LinkNode = node;
                     }
                     else
                     {
@@ -3176,11 +3237,25 @@ namespace HomeNet.Parsing
             }
         }
 
-        private Hyperlink CreateHyperlink(string href)
+        // linkNode: the <a> element. On a page with scripts the click goes to the page first (the link is followed
+        // by the page's default action unless a listener cancels it); otherwise the link is followed directly.
+        private Hyperlink CreateHyperlink(string href, DomNode linkNode)
         {
             string target = ResolveLinkTarget(href);
             var link = new Hyperlink();
             var onNavigate = _onNavigate; // local copy, so the handler doesn't keep the whole renderer alive
+            DomEventRoute route = _events;
+
+            void Follow()
+            {
+                IDomEventSink sink = route?.Sink;
+                if (sink != null && linkNode != null)
+                {
+                    sink.Click(RenderedNode.UnderMouse(linkNode));
+                    return;
+                }
+                onNavigate?.Invoke(target, null, "GET");
+            }
 
             // NavigateUri is also read by MainWindow's middle-click "open in new tab" handler
             if (Uri.TryCreate(target, UriKind.RelativeOrAbsolute, out Uri uri))
@@ -3189,12 +3264,12 @@ namespace HomeNet.Parsing
                 link.RequestNavigate += (sender, args) =>
                 {
                     args.Handled = true;
-                    onNavigate?.Invoke(target, null, "GET");
+                    Follow();
                 };
             }
             else
             {
-                link.Click += (sender, args) => onNavigate?.Invoke(target, null, "GET");
+                link.Click += (sender, args) => Follow();
             }
 
             return link;
@@ -3452,8 +3527,10 @@ namespace HomeNet.Parsing
 
             string name = node.GetAttribute("name");
             string value = node.GetAttribute("value");
+            string currentValue = node.FormValue ?? value; // what the user typed or a script set, else the markup's value
             FormContext form = ctx.Form;
             FrameworkElement control;
+            DomEventRoute route = _events;
 
             switch (type)
             {
@@ -3462,7 +3539,11 @@ namespace HomeNet.Parsing
                     ToggleButton toggle = type == "checkbox"
                         ? new CheckBox()
                         : new RadioButton { GroupName = (form?.GroupPrefix ?? "homenet-noform") + ":" + name };
-                    toggle.IsChecked = node.HasAttribute("checked");
+                    toggle.IsChecked = node.FormChecked ?? node.HasAttribute("checked");
+                    toggle.Click += (s, e) =>
+                    {
+                        if (!SuppressEvents) route?.Sink?.Toggle(node, toggle.IsChecked == true);
+                    };
                     toggle.VerticalAlignment = VerticalAlignment.Center;
                     toggle.Margin = new Thickness(2, 0, 4, 0);
                     string submitted = string.IsNullOrEmpty(value) ? "on" : value;
@@ -3484,10 +3565,13 @@ namespace HomeNet.Parsing
                         Padding = new Thickness(10, 2, 10, 2),
                         Margin = new Thickness(2, 1, 2, 1)
                     };
-                    if (type == "submit" || type == "image")
+                    bool submits = type == "submit" || type == "image";
+                    button.Click += (s, e) =>
                     {
-                        button.Click += (s, e) => SubmitForm(form, name, value);
-                    }
+                        IDomEventSink sink = route?.Sink;
+                        if (sink != null) sink.Click(node);
+                        else if (submits) SubmitForm(form, name, value);
+                    };
                     control = button;
                     break;
 
@@ -3500,10 +3584,16 @@ namespace HomeNet.Parsing
                         Padding = new Thickness(4, 1, 4, 1),
                         Margin = new Thickness(2, 1, 2, 1)
                     };
+                    if (!string.IsNullOrEmpty(node.FormValue)) passwordBox.Password = node.FormValue;
                     form?.AddField(name, () => passwordBox.Password);
+                    passwordBox.PasswordChanged += (s, e) =>
+                    {
+                        if (!SuppressEvents) route?.Sink?.Input(node, passwordBox.Password);
+                    };
                     passwordBox.KeyDown += (s, e) =>
                     {
-                        if (e.Key == Key.Enter)
+                        // With scripts, the page decides (Enter becomes keydown, then the form's implicit submission)
+                        if (e.Key == Key.Enter && route?.Sink == null)
                         {
                             e.Handled = true;
                             SubmitForm(form, null, null);
@@ -3520,7 +3610,7 @@ namespace HomeNet.Parsing
                     // text, search, email, url, tel, number, date, ... all become a TextBox
                     var textBox = new TextBox
                     {
-                        Text = value,
+                        Text = currentValue,
                         Width = GetInputWidth(node, ctx.AvailableWidth),
                         MinHeight = 24,
                         VerticalContentAlignment = VerticalAlignment.Center,
@@ -3532,18 +3622,23 @@ namespace HomeNet.Parsing
                     form?.AddField(name, () => textBox.Text);
                     textBox.KeyDown += (s, e) =>
                     {
-                        if (e.Key == Key.Enter)
+                        if (e.Key == Key.Enter && route?.Sink == null)
                         {
                             e.Handled = true;
                             SubmitForm(form, null, null);
                         }
                     };
+                    HookTextInput(textBox, node);
                     control = textBox;
                     break;
             }
 
             if (node.HasAttribute("disabled")) control.IsEnabled = false;
-            if (control is Control styled) ApplyControlStyles(styled, node, ctx);
+            if (control is Control styled)
+            {
+                ApplyControlStyles(styled, node, ctx);
+                HookControl(styled, node);
+            }
             AddControl(control, target, state);
         }
 
@@ -3564,14 +3659,18 @@ namespace HomeNet.Parsing
                 Margin = new Thickness(2, 1, 2, 1)
             };
 
-            if (type == "submit")
+            FormContext form = ctx.Form;
+            DomEventRoute route = _events;
+            button.Click += (s, e) =>
             {
-                FormContext form = ctx.Form;
-                button.Click += (s, e) => SubmitForm(form, name, value);
-            }
+                IDomEventSink sink = route?.Sink;
+                if (sink != null) sink.Click(node);
+                else if (type == "submit") SubmitForm(form, name, value);
+            };
 
             if (node.HasAttribute("disabled")) button.IsEnabled = false;
             ApplyControlStyles(button, node, ctx);
+            HookControl(button, node);
             AddControl(button, target, state);
         }
 
@@ -3592,17 +3691,23 @@ namespace HomeNet.Parsing
                     IsEnabled = !option.HasAttribute("disabled")
                 };
 
-                if (option.HasAttribute("selected")) selectedIndex = combo.Items.Count;
+                if (option.FormSelected ?? option.HasAttribute("selected")) selectedIndex = combo.Items.Count;
                 combo.Items.Add(item);
             }
 
             combo.SelectedIndex = selectedIndex >= 0 ? selectedIndex : (combo.Items.Count > 0 ? 0 : -1);
             ctx.Form?.AddField(node.GetAttribute("name"), () => (combo.SelectedItem as ComboBoxItem)?.Tag as string);
+            DomEventRoute route = _events;
+            combo.SelectionChanged += (s, e) =>
+            {
+                if (!SuppressEvents) route?.Sink?.Change(node, (combo.SelectedItem as ComboBoxItem)?.Tag as string ?? string.Empty);
+            };
 
             if (node.HasAttribute("disabled")) combo.IsEnabled = false;
             double? comboWidth = GetCssControlWidth(node, ctx.AvailableWidth);
             if (comboWidth.HasValue) combo.Width = comboWidth.Value;
             ApplyControlStyles(combo, node, ctx);
+            HookControl(combo, node);
             AddControl(combo, target, state);
         }
 
@@ -3610,6 +3715,7 @@ namespace HomeNet.Parsing
         {
             string text = node.GetTextContent();
             if (text.StartsWith("\n")) text = text.Substring(1);
+            if (node.FormValue != null) text = node.FormValue;
 
             int cols = (int)ParseAttributeNumber(node.GetAttribute("cols"), 20, 1, 500);
             int rows = (int)ParseAttributeNumber(node.GetAttribute("rows"), 2, 1, 200);
@@ -3631,7 +3737,128 @@ namespace HomeNet.Parsing
             double? areaWidth = GetCssControlWidth(node, ctx.AvailableWidth);
             if (areaWidth.HasValue) box.Width = areaWidth.Value;
             ApplyControlStyles(box, node, ctx);
+            HookTextInput(box, node);
+            HookControl(box, node);
             AddControl(box, target, state);
+        }
+
+        // Focus and keys of any form control, for the page's scripts (focus, blur, keydown, keyup)
+        private void HookControl(Control control, DomNode node)
+        {
+            Controls.Add(new KeyValuePair<DomNode, Control>(node, control));
+            DomEventRoute route = _events;
+            if (route == null) return;
+
+            control.IsKeyboardFocusWithinChanged += (s, e) =>
+            {
+                if (!SuppressEvents) route.Sink?.Focus(node, (bool)e.NewValue);
+            };
+            if (control is TextBox || control is PasswordBox)
+            {
+                // Preview: a TextBox handles navigation keys (arrows, Backspace) itself, so KeyDown never sees them
+                control.PreviewKeyDown += (s, e) => ForwardKey(route, node, "keydown", e);
+                control.PreviewKeyUp += (s, e) => ForwardKey(route, node, "keyup", e);
+            }
+        }
+
+        // Typing (input events) and the edited value when the box loses focus (change event)
+        private void HookTextInput(TextBox box, DomNode node)
+        {
+            DomEventRoute route = _events;
+            if (route == null) return;
+            string valueAtFocus = box.Text;
+            box.TextChanged += (s, e) =>
+            {
+                if (!SuppressEvents) route.Sink?.Input(node, box.Text);
+            };
+            box.IsKeyboardFocusWithinChanged += (s, e) =>
+            {
+                if ((bool)e.NewValue)
+                {
+                    valueAtFocus = box.Text;
+                }
+                else if (box.Text != valueAtFocus && !SuppressEvents)
+                {
+                    valueAtFocus = box.Text;
+                    route.Sink?.Change(node, box.Text);
+                }
+            };
+        }
+
+        private static void ForwardKey(DomEventRoute route, DomNode node, string type, KeyEventArgs e)
+        {
+            IDomEventSink sink = route.Sink;
+            if (sink == null || SuppressEvents) return;
+            Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+            ModifierKeys keyboard = Keyboard.Modifiers;
+            var (name, code, keyCode) = DomKey(key, (keyboard & ModifierKeys.Shift) != 0);
+            if (name == null) return;
+            DomKeyModifiers modifiers = DomKeyModifiers.None;
+            if ((keyboard & ModifierKeys.Shift) != 0) modifiers |= DomKeyModifiers.Shift;
+            if ((keyboard & ModifierKeys.Control) != 0) modifiers |= DomKeyModifiers.Control;
+            if ((keyboard & ModifierKeys.Alt) != 0) modifiers |= DomKeyModifiers.Alt;
+            if ((keyboard & ModifierKeys.Windows) != 0) modifiers |= DomKeyModifiers.Meta;
+            sink.Key(node, type, name, code, keyCode, modifiers);
+        }
+
+        // WPF key -> the DOM's key, code and legacy keyCode
+        private static (string Key, string Code, int KeyCode) DomKey(Key key, bool shift)
+        {
+            if (key >= Key.A && key <= Key.Z)
+            {
+                char letter = (char)('a' + (key - Key.A));
+                return (shift ? char.ToUpperInvariant(letter).ToString() : letter.ToString(), "Key" + char.ToUpperInvariant(letter), 'A' + (key - Key.A));
+            }
+            if (key >= Key.D0 && key <= Key.D9)
+            {
+                int digit = key - Key.D0;
+                return (digit.ToString(CultureInfo.InvariantCulture), "Digit" + digit, 48 + digit);
+            }
+            if (key >= Key.NumPad0 && key <= Key.NumPad9)
+            {
+                int digit = key - Key.NumPad0;
+                return (digit.ToString(CultureInfo.InvariantCulture), "Numpad" + digit, 96 + digit);
+            }
+            if (key >= Key.F1 && key <= Key.F12)
+            {
+                int number = key - Key.F1 + 1;
+                return ("F" + number, "F" + number, 111 + number);
+            }
+            switch (key)
+            {
+                case Key.Enter: return ("Enter", "Enter", 13);
+                case Key.Escape: return ("Escape", "Escape", 27);
+                case Key.Back: return ("Backspace", "Backspace", 8);
+                case Key.Tab: return ("Tab", "Tab", 9);
+                case Key.Space: return (" ", "Space", 32);
+                case Key.Left: return ("ArrowLeft", "ArrowLeft", 37);
+                case Key.Up: return ("ArrowUp", "ArrowUp", 38);
+                case Key.Right: return ("ArrowRight", "ArrowRight", 39);
+                case Key.Down: return ("ArrowDown", "ArrowDown", 40);
+                case Key.Delete: return ("Delete", "Delete", 46);
+                case Key.Insert: return ("Insert", "Insert", 45);
+                case Key.Home: return ("Home", "Home", 36);
+                case Key.End: return ("End", "End", 35);
+                case Key.PageUp: return ("PageUp", "PageUp", 33);
+                case Key.PageDown: return ("PageDown", "PageDown", 34);
+                case Key.LeftShift: return ("Shift", "ShiftLeft", 16);
+                case Key.RightShift: return ("Shift", "ShiftRight", 16);
+                case Key.LeftCtrl: return ("Control", "ControlLeft", 17);
+                case Key.RightCtrl: return ("Control", "ControlRight", 17);
+                case Key.LeftAlt: return ("Alt", "AltLeft", 18);
+                case Key.RightAlt: return ("Alt", "AltRight", 18);
+                case Key.OemComma: return (shift ? "<" : ",", "Comma", 188);
+                case Key.OemPeriod: return (shift ? ">" : ".", "Period", 190);
+                case Key.OemMinus: return (shift ? "_" : "-", "Minus", 189);
+                case Key.OemPlus: return (shift ? "+" : "=", "Equal", 187);
+                case Key.Oem2: return (shift ? "?" : "/", "Slash", 191);
+                case Key.Multiply: return ("*", "NumpadMultiply", 106);
+                case Key.Add: return ("+", "NumpadAdd", 107);
+                case Key.Subtract: return ("-", "NumpadSubtract", 109);
+                case Key.Divide: return ("/", "NumpadDivide", 111);
+                case Key.Decimal: return (".", "NumpadDecimal", 110);
+                default: return (null, null, 0);
+            }
         }
 
         private static void AddControl(UIElement control, InlineCollection target, InlineState state)
@@ -4661,6 +4888,7 @@ namespace HomeNet.Parsing
             public double AvailableWidth = FallbackViewportWidth; // content width of the containing block, in DIPs
             public bool Preformatted;
             public string LinkHref;
+            public DomNode LinkNode;      // the <a> element LinkHref came from
             public FormContext Form;
             public int Depth;
             public int ListDepth;

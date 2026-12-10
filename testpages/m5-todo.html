@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HomeNet M5: todo list</title>
+<style>
+  .done span { text-decoration: line-through; color: #888; }
+  .empty { color: #888; font-style: italic; }
+  li button { margin-left: 8px; }
+</style>
+</head>
+<body>
+<h1>HomeNet milestone 5: todo list</h1>
+<p>Type a task and press Enter or click Add. Tick a box to mark it done, click Remove to delete it, and use
+the filters. Nothing should reload the page.</p>
+<form id="new-todo">
+  <input id="text" name="text" placeholder="What needs doing?" autocomplete="off">
+  <button type="submit">Add</button>
+</form>
+<p>
+  Show:
+  <a href="#all" class="filter" data-filter="all">All</a> |
+  <a href="#active" class="filter" data-filter="active">Active</a> |
+  <a href="#done" class="filter" data-filter="done">Done</a>
+</p>
+<ul id="list"></ul>
+<p class="empty" id="empty">Nothing to do.</p>
+<p><span id="left">0 items left</span> <button id="clear" type="button">Clear done</button></p>
+<template id="row">
+  <li><label><input type="checkbox"> <span></span></label><button type="button" class="remove">Remove</button></li>
+</template>
+<script>
+  (function () {
+    var todos = [];
+    var nextId = 1;
+    var filter = 'all';
+    var list = document.getElementById('list');
+    var input = document.getElementById('text');
+    var template = document.getElementById('row');
+
+    function visible(todo) {
+      return filter === 'all' || (filter === 'done') === todo.done;
+    }
+
+    function render() {
+      list.innerHTML = '';
+      todos.filter(visible).forEach(function (todo) {
+        var row = template.content.cloneNode(true).firstElementChild;
+        row.dataset.id = todo.id;
+        row.classList.toggle('done', todo.done);
+        row.querySelector('span').textContent = todo.text;
+        row.querySelector('input').checked = todo.done;
+        list.appendChild(row);
+      });
+      var left = todos.filter(function (t) { return !t.done; }).length;
+      document.getElementById('left').textContent = left + (left === 1 ? ' item left' : ' items left');
+      document.getElementById('empty').hidden = list.children.length > 0;
+      var links = document.querySelectorAll('.filter');
+      for (var i = 0; i < links.length; i++) {
+        links[i].style.fontWeight = links[i].dataset.filter === filter ? 'bold' : 'normal';
+      }
+    }
+
+    function find(element) {
+      var row = element.closest('li');
+      var id = Number(row.dataset.id);
+      for (var i = 0; i < todos.length; i++) if (todos[i].id === id) return i;
+      return -1;
+    }
+
+    document.getElementById('new-todo').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var text = input.value.trim();
+      if (!text) return;
+      todos.push({ id: nextId++, text: text, done: false });
+      input.value = '';
+      input.focus();
+      render();
+    });
+
+    // One listener for every row (event delegation), like real apps do
+    list.addEventListener('change', function (e) {
+      if (e.target.type !== 'checkbox') return;
+      todos[find(e.target)].done = e.target.checked;
+      render();
+    });
+    list.addEventListener('click', function (e) {
+      if (!e.target.classList.contains('remove')) return;
+      todos.splice(find(e.target), 1);
+      render();
+    });
+
+    document.getElementById('clear').addEventListener('click', function () {
+      todos = todos.filter(function (t) { return !t.done; });
+      render();
+    });
+
+    function readHash() {
+      var wanted = location.hash.replace('#', '');
+      filter = wanted === 'active' || wanted === 'done' ? wanted : 'all';
+      render();
+    }
+    window.addEventListener('hashchange', readHash);
+    readHash();
+  })();
+</script>
+</body>
+</html>

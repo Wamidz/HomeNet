@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HomeNet M5: counter</title>
+<style>
+  .count { font-size: 32px; font-weight: bold; }
+  .negative { color: #c0392b; }
+  .big { color: #27ae60; }
+</style>
+</head>
+<body>
+<h1>HomeNet milestone 5: counter</h1>
+<p>Click the buttons. The number, the colour and the history line should update at once, and the
+page should keep its scroll position.</p>
+<p class="count" id="count">0</p>
+<p>
+  <button id="dec" type="button">- 1</button>
+  <button id="inc" type="button">+ 1</button>
+  <button id="add10" type="button" data-step="10">+ 10</button>
+  <button id="reset" type="button">Reset</button>
+</p>
+<p><label><input type="checkbox" id="auto"> Count up every second</label></p>
+<p id="history">No clicks yet.</p>
+<script>
+  (function () {
+    var count = 0, clicks = 0, timer = null;
+    var display = document.getElementById('count');
+    var history = document.getElementById('history');
+
+    function render() {
+      display.textContent = String(count);
+      display.classList.toggle('negative', count < 0);
+      display.classList.toggle('big', count >= 10);
+      document.title = 'Counter: ' + count;
+    }
+
+    function change(step, why) {
+      count += step;
+      clicks++;
+      history.textContent = clicks + (clicks === 1 ? ' change' : ' changes') + ', last: ' + why;
+      render();
+    }
+
+    document.getElementById('inc').addEventListener('click', function () { change(1, '+1'); });
+    document.getElementById('dec').onclick = function () { change(-1, '-1'); };
+    document.getElementById('add10').addEventListener('click', function (e) {
+      var step = parseInt(e.currentTarget.dataset.step, 10);
+      change(step, '+' + step);
+    });
+    document.getElementById('reset').addEventListener('click', function () {
+      count = 0;
+      clicks = 0;
+      history.textContent = 'No clicks yet.';
+      render();
+    });
+    document.getElementById('auto').addEventListener('change', function (e) {
+      if (e.target.checked) timer = setInterval(function () { change(1, 'timer'); }, 1000);
+      else { clearInterval(timer); timer = null; }
+    });
+
+    render();
+  })();
+</script>
+</body>
+</html>

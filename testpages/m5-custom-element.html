@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HomeNet M5: custom element</title>
+<style>
+  star-rating { display: block; margin: 8px 0; }
+  star-rating .star { cursor: pointer; font-size: 24px; color: #bbb; }
+  star-rating .star.on { color: #f1c40f; }
+</style>
+</head>
+<body>
+<h1>HomeNet milestone 5: custom element</h1>
+<p>The stars below are a <code>&lt;star-rating&gt;</code> custom element. The first one is in the page
+markup before the element is defined, so it has to be upgraded. Click a star to rate. "Add a rating"
+creates more elements from script, and "Remove last" removes one, which should log a disconnect.</p>
+<star-rating id="first" value="2" max="5" label="Coffee"></star-rating>
+<p>
+  <button id="add" type="button">Add a rating</button>
+  <button id="remove" type="button">Remove last</button>
+</p>
+<div id="more"></div>
+<p>Event log:</p>
+<pre id="log"></pre>
+<script>
+  (function () {
+    var log = document.getElementById('log');
+    function write(line) { log.textContent += line + '\n'; }
+
+    // ES5 custom element: Reflect.construct stands in for class extends HTMLElement
+    function StarRating() {
+      return Reflect.construct(HTMLElement, [], StarRating);
+    }
+    StarRating.prototype = Object.create(HTMLElement.prototype);
+    StarRating.prototype.constructor = StarRating;
+    StarRating.observedAttributes = ['value', 'max'];
+
+    StarRating.prototype.connectedCallback = function () {
+      var self = this;
+      if (!this._wired) {
+        this._wired = true;
+        this.addEventListener('click', function (e) {
+          var star = e.target.closest('.star');
+          if (!star) return;
+          self.setAttribute('value', star.dataset.value);
+          self.dispatchEvent(new CustomEvent('rate', { bubbles: true, detail: { label: self.label, value: self.value } }));
+        });
+      }
+      this.render();
+      write('connected: ' + this.label);
+    };
+    StarRating.prototype.disconnectedCallback = function () { write('disconnected: ' + this.label); };
+    StarRating.prototype.attributeChangedCallback = function (name, oldValue, newValue) {
+      if (this.isConnected) this.render();
+    };
+    StarRating.prototype.render = function () {
+      var html = '<b>' + this.label + ':</b> ';
+      for (var i = 1; i <= this.max; i++) {
+        html += '<span class="star' + (i <= this.value ? ' on' : '') + '" data-value="' + i + '">' + (i <= this.value ? '★' : '☆') + '</span>';
+      }
+      this.innerHTML = html + ' <small>(' + this.value + '/' + this.max + ')</small>';
+    };
+    Object.defineProperty(StarRating.prototype, 'value', {
+      get: function () { return Number(this.getAttribute('value')) || 0; },
+      set: function (v) { this.setAttribute('value', String(v)); }
+    });
+    Object.defineProperty(StarRating.prototype, 'max', {
+      get: function () { return Number(this.getAttribute('max')) || 5; }
+    });
+    Object.defineProperty(StarRating.prototype, 'label', {
+      get: function () { return this.getAttribute('label') || 'Rating'; }
+    });
+
+    customElements.whenDefined('star-rating').then(function () { write('star-rating is defined'); });
+    customElements.define('star-rating', StarRating);
+
+    var names = ['Tea', 'Cake', 'Music', 'Weather'];
+    var made = 0;
+    document.getElementById('add').addEventListener('click', function () {
+      var rating = document.createElement('star-rating');
+      rating.setAttribute('label', names[made % names.length] + ' ' + (++made));
+      rating.value = 3;
+      document.getElementById('more').appendChild(rating);
+    });
+    document.getElementById('remove').addEventListener('click', function () {
+      var more = document.getElementById('more');
+      if (more.lastElementChild) more.lastElementChild.remove();
+    });
+    document.addEventListener('rate', function (e) {
+      write('rated ' + e.detail.label + ': ' + e.detail.value);
+    });
+  })();
+</script>
+</body>
+</html>
